@@ -49,7 +49,7 @@
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
-#define SSR_RAIN_AMOUNT       0.0f     // mặc định 0..1 lượng mưa trên kính (đổi lúc chơi bằng Documents/ssr.ini: rain=1)
+#define SSR_RAIN_AMOUNT       1.0f     // mặc định 0..1 lượng mưa trên kính (đổi lúc chơi bằng Documents/ssr.ini: rain=0 để tắt)
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 #define SSR_DROP_DENSITY      1.0f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
 #define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
@@ -728,7 +728,8 @@ static uint32_t                    gFrame;
 static uint32_t                    gSteps = SSR_MAX_STEPS;
 static BOOL                        gThermalSkip;
 static BOOL                        gLite;
-static BOOL                        gHot;    // chỉ khi máy nóng (Serious): mới tắt giọt mưa
+static BOOL                        gHot;
+static BOOL                        gDropsUser = YES;   // ssr.ini: drops=0 để tắt tay
 static BOOL                        gMetalHooked;
 static char                        kDrawKey;
 
@@ -908,9 +909,14 @@ static double gFlashStart = -100.0;
 // Đọc Documents/ssr.ini (mỗi ~2 giây) lúc đang chơi: rain=0..1 (mưa trên kính), density=0..3 (mật độ giọt), flash=0/1 (chớp sáng).
 static void ssrReloadConfig(void) {
     NSString *dir = [logPath() stringByDeletingLastPathComponent];
-    NSString *t = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ssr.ini"]
-                                            encoding:NSUTF8StringEncoding error:nil];
-    if (!t) return;
+    NSString *iniPath = [dir stringByAppendingPathComponent:@"ssr.ini"];
+    NSString *t = [NSString stringWithContentsOfFile:iniPath encoding:NSUTF8StringEncoding error:nil];
+    if (!t) {
+        SSR_LOG_ONCE(@"không có ssr.ini tại %@ (dùng mặc định rain=%.2f density=%.2f flash=%d)",
+                     iniPath, gRainAmt, gDropDensity, gFlashOn);
+        return;
+    }
+    SSR_LOG_ONCE(@"đã đọc ssr.ini tại %@", iniPath);
     for (NSString *line in [t componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
         NSString *l = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         if ([l hasPrefix:@"rain="]) {
@@ -919,6 +925,8 @@ static void ssrReloadConfig(void) {
         } else if ([l hasPrefix:@"density="]) {
             float v = [[l substringFromIndex:8] floatValue];
             gDropDensity = MAX(0.0f, MIN(3.0f, v));
+        } else if ([l hasPrefix:@"drops="]) {
+            gDropsUser = ([[l substringFromIndex:6] floatValue] > 0.5f);
         } else if ([l hasPrefix:@"flash="]) {
             gFlashOn = ([[l substringFromIndex:6] floatValue] > 0.5f);
         }
@@ -1033,7 +1041,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         if (!gScratch) { SSRLog(@"LỖI: không tạo được scratch texture"); return; }
     }
 
-    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && !gHot && (gRainAmt > 0.01f);
+    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && gDropsUser && (gRainAmt > 0.01f);
     id<MTLTexture> mid = nil;
     if (useDrops) {
         if (!gScratch2 || gScratch2.width != color.width || gScratch2.height != color.height ||
@@ -1126,7 +1134,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         static uint32_t sDropWhy = 0;
         if (sDropWhy < 3 && (gFrame % 300) == 1) {
             sDropWhy++;
-            SSRLog(@"giọt mưa đang TẮT: rain=%.2f (cần >0.01, đặt trong ssr.ini) hot=%d psoDrops=%d", gRainAmt, gHot, gPSODrops != nil);
+            SSRLog(@"giọt mưa đang TẮT: rain=%.2f (cần >0.01) drops=%d psoDrops=%d", gRainAmt, gDropsUser, gPSODrops != nil);
         }
     }
     SSR_LOG_ONCE(@"SSR hoạt động: color=%lux%lu fmt=%lu depth=%lux%lu reversed=%d steps=%u drops=%d",

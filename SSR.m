@@ -24,8 +24,8 @@
 #define SSR_NEAR_Z            0.1f     // near plane của game (ước lượng)
 #define SSR_FAR_Z             1000.0f  // far plane của game (ước lượng)
 #define SSR_FOV_Y_DEG         55.0f    // FOV dọc (độ)
-#define SSR_ASSUME_REVERSED_Z 0        // 1 nếu game dùng reversed-Z và không clear depth
-#define SSR_MAX_STEPS         24u      // số bước ray march
+#define SSR_ASSUME_REVERSED_Z 1        // 1 nếu game dùng reversed-Z và không clear depth
+#define SSR_MAX_STEPS         32u      // số bước ray march
 #define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
 #define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
@@ -36,10 +36,11 @@
 
 #define SSR_ROAD_ROUGH        0.55f    // độ nhám hạt nhựa đường (0..1+)
 #define SSR_PUDDLE_AMOUNT     0.45f    // tỉ lệ vũng nước trên mặt đường (0..1)
-#define SSR_WET_DARKEN        0.28f    // độ tối của nhựa đường ẩm
-#define SSR_WET_CONTRAST      0.25f    // tăng tương phản nhựa đường ẩm
+#define SSR_WET_DARKEN        0.0f     // độ tối của nhựa đường ẩm
+#define SSR_WET_CONTRAST      0.0f     // tăng tương phản nhựa đường ẩm
 
-#define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính
+#define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
+#define SSR_DROPS_ENABLED     0        // bật giọt mưa trên ống kính (0 = tắt hẳn)
 #define SSR_RAIN_AMOUNT       1.0f     // 0..1 lượng mưa trên kính
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 // ======================================================================
@@ -279,20 +280,51 @@ static NSString *ssrShaderSource(void) {
         float4 base = src.read(gid);
         dst.write(base, gid);
 
-        float z0 = fetchDepth(depth, uv);
+        float2 dsz = float2(float(depth.get_width()), float(depth.get_height()));
+        float2 uvD = (floor(clamp(uv * dsz, float2(0.0f), dsz - float2(1.0f))) + 0.5f) / dsz;
+        float z0 = fetchDepth(depth, uvD);
         if (isSky(z0, p)) return;
-        float2 dt = 1.0f / float2(float(depth.get_width()), float(depth.get_height()));
+        float2 dt = 1.0f / dsz;
         float L0 = linDepth(z0, p);
-        float3 P0 = viewPos(uv, L0, p);
-        float3 Pr = posAt(depth, uv + float2(dt.x, 0.0f), p);
-        float3 Pl = posAt(depth, uv - float2(dt.x, 0.0f), p);
-        float3 Pd = posAt(depth, uv + float2(0.0f, dt.y), p);
-        float3 Pu = posAt(depth, uv - float2(0.0f, dt.y), p);
+        float3 P0 = viewPos(uvD, L0, p);
+        float3 Pr = posAt(depth, uvD + float2(dt.x, 0.0f), p);
+        float3 Pl = posAt(depth, uvD - float2(dt.x, 0.0f), p);
+        float3 Pd = posAt(depth, uvD + float2(0.0f, dt.y), p);
+        float3 Pu = posAt(depth, uvD - float2(0.0f, dt.y), p);
         float lim = -0.9f * p.farZ;
         if (Pr.z < lim || Pl.z < lim || Pd.z < lim || Pu.z < lim) return;
 
-        float3 dx = (fabs(Pr.z - P0.z) < fabs(P0.z - Pl.z)) ? (Pr - P0) : (P0 - Pl);
-        float3 dy = (fabs(Pd.z - P0.z) < fabs(P0.z - Pu.z)) ? (Pd - P0) : (P0 - Pu);
+        float dzxR = fabs(Pr.z - P0.z);
+        float dzxL = fabs(P0.z - Pl.z);
+        float dzyD = fabs(Pd.z - P0.z);
+        float dzyU = fabs(P0.z - Pu.z);
+
+        float edgeJ = 0.08f * L0 + 0.05f;
+        if (min(dzxR, dzxL) > edgeJ || min(dzyD, dzyU) > edgeJ) return;
+
+        float3 dx = (dzxR < dzxL) ? (Pr - P0) : (P0 - Pl);
+        float3 dy = (dzyD < dzyU) ? (Pd - P0) : (P0 - Pu);
+
+        float qEps = 2.0e-4f * L0 + 1.0e-4f;
+        bool stairX = (min(dzxR, dzxL) < qEps) && (max(dzxR, dzxL) > 8.0f * qEps);
+        bool stairY = (min(dzyD, dzyU) < qEps) && (max(dzyD, dzyU) > 8.0f * qEps);
+        if (stairX || stairY) {
+            float2 d4 = dt * 4.0f;
+            float3 Pr4 = posAt(depth, uvD + float2(d4.x, 0.0f), p);
+            float3 Pl4 = posAt(depth, uvD - float2(d4.x, 0.0f), p);
+            float3 Pd4 = posAt(depth, uvD + float2(0.0f, d4.y), p);
+            float3 Pu4 = posAt(depth, uvD - float2(0.0f, d4.y), p);
+            float curveTol = 0.05f * L0 + 0.1f;
+            bool wideOK = (Pr4.z > lim) && (Pl4.z > lim) && (Pd4.z > lim) && (Pu4.z > lim) &&
+                          (fabs(Pr4.z + Pl4.z - 2.0f * P0.z) < curveTol) &&
+                          (fabs(Pd4.z + Pu4.z - 2.0f * P0.z) < curveTol);
+            if (wideOK) {
+                dx = Pr4 - Pl4;
+                dy = Pd4 - Pu4;
+            } else {
+                return;
+            }
+        }
         float3 nraw = cross(dy, dx);
         float nlen = length(nraw);
         if (nlen < 1e-8f) return;
@@ -333,13 +365,21 @@ static NSString *ssrShaderSource(void) {
         float distFadeN = 1.0f - smoothstep(18.0f, 70.0f, L0);
         float3 Nr = N;
         if (roadW > 0.01f) {
+            uint xl = (gid.x > 0u) ? gid.x - 1u : 0u;
+            uint xr = min(gid.x + 1u, W - 1u);
+            uint yu = (gid.y > 0u) ? gid.y - 1u : 0u;
+            uint yd = min(gid.y + 1u, H - 1u);
+            float gx = luma(src.read(uint2(xr, gid.y)).rgb) - luma(src.read(uint2(xl, gid.y)).rgb);
+            float gy = luma(src.read(uint2(gid.x, yd)).rgb) - luma(src.read(uint2(gid.x, yu)).rgb);
+            float2 gradTex = float2(gx, gy);
+
             float2 fp = wp * 14.0f;
             float eps = 0.05f;
             float h0 = fbm(fp, 4);
             float2 gradN = float2(fbm(fp + float2(eps, 0.0f), 4) - h0,
                                   fbm(fp + float2(0.0f, eps), 4) - h0) / eps;
-            float2 g = gradN * 0.35f;
-            float amp = min(p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW, 0.04f);
+            float2 g = gradTex * 3.0f + gradN * 0.35f;
+            float amp = min(p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW, 0.004f);
 
             float3 upv = (fabs(N.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
             float3 T = normalize(cross(upv, N));
@@ -360,7 +400,7 @@ static NSString *ssrShaderSource(void) {
         float jitter = fract(52.9829189f * fract(dot(float2(gid) + float(p.frameIndex % 64u) * 5.588238f,
                                                      float2(0.06711056f, 0.00583715f))));
         float3 O = P0 + N * (0.01f * L0 + 0.02f);
-        float stepLen = max(0.1f, L0 * 0.02f) * (0.6f + 0.8f * jitter);
+        float stepLen = max(0.05f, L0 * 0.012f) * (0.35f + 1.3f * jitter);
         float t = 0.0f;
         float prevT = 0.0f;
         bool hit = false;
@@ -370,7 +410,7 @@ static NSString *ssrShaderSource(void) {
         for (uint i = 0u; i < p.maxSteps; ++i) {
             prevT = t;
             t += stepLen;
-            stepLen *= 1.12f;
+            stepLen *= 1.07f;
             if (t > p.maxDistance) break;
             float2 uvQ;
             bool ok;
@@ -568,7 +608,7 @@ static NSString *ssrShaderSource(void) {
 
         float4 base = src.sample(smp, uv, level(0.0f));
 
-        // độ sáng toàn cảnh: chỉ dùng để chỉnh độ sáng điểm highlight (giọt mưa luôn hiện)
+        // độ sáng toàn cảnh: nắng gắt -> ẩn giọt mưa; mưa/hoàng hôn/đêm -> hiện rõ
         float gl = 0.0f;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) {
@@ -577,7 +617,7 @@ static NSString *ssrShaderSource(void) {
             }
         }
         gl /= 9.0f;
-        float vis = p.dropStrength * saturate(p.rain);
+        float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.45f, 0.70f, gl));
         if (vis < 0.01f) { dst.write(base, gid); return; }
         float night = 1.0f - smoothstep(0.20f, 0.60f, gl);
 
@@ -738,8 +778,10 @@ static BOOL buildPipeline(void) {
 
     gPSO = makePSO(lib, @"ssr");
     if (!gPSO) return NO;
+#if SSR_DROPS_ENABLED
     gPSODrops = makePSO(lib, @"ssr_drops");
     if (!gPSODrops) SSRLog(@"Hiệu ứng giọt mưa bị tắt do lỗi pipeline, SSR vẫn chạy bình thường");
+#endif
     return YES;
 }
 
@@ -805,6 +847,10 @@ static id<MTLTexture> makeScratch(MTLPixelFormat cf, NSUInteger w, NSUInteger h,
 
 static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (!gPSO || !cb || !drawable) return;
+#if SSR_DEBUG_BYPASS
+    SSR_LOG_ONCE(@"SSR_DEBUG_BYPASS=1: SSR đang bị tắt để kiểm tra");
+    return;
+#endif
 
     NSArray<id<MTLTexture>> *cands;
     NSArray<NSNumber *> *revs;
@@ -849,13 +895,38 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     id<MTLTexture> depth = nil;
     BOOL reversed = (SSR_ASSUME_REVERSED_Z != 0);
     NSUInteger bestArea = 0;
+    int bestTier = 0;
     for (NSUInteger i = 0; i < cands.count; i++) {
         id<MTLTexture> t = cands[i];
         if (!sizeMatches(t.width, t.height, color.width, color.height)) continue;
         NSUInteger area = t.width * t.height;
-        if (area >= bestArea) { bestArea = area; depth = t; reversed = revs[i].boolValue; }
+        // Ưu tiên depth 32-bit của cảnh 3D chính (tier 2) hơn depth 16-bit/phụ (tier 1).
+        // Cùng tier thì dùng ">" để giữ pass 3D đầu tiên, không bị depth phụ cuối frame ghi đè.
+        BOOL is32 = (t.pixelFormat == MTLPixelFormatDepth32Float ||
+                     t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+        int tier = is32 ? 2 : 1;
+        if (tier > bestTier || (tier == bestTier && area > bestArea)) {
+            bestTier = tier; bestArea = area; depth = t; reversed = revs[i].boolValue;
+        }
     }
     if (!depth) return;
+
+    {
+        static uint32_t sDbgCount = 0;
+        if (sDbgCount < 6 && (gFrame % 120) == 1) {
+            sDbgCount++;
+            NSMutableString *ms = [NSMutableString string];
+            for (NSUInteger i = 0; i < cands.count; i++) {
+                id<MTLTexture> ct = cands[i];
+                [ms appendFormat:@" [%lux%lu fmt=%lu rev=%d]", (unsigned long)ct.width,
+                 (unsigned long)ct.height, (unsigned long)ct.pixelFormat, revs[i].boolValue];
+            }
+            SSRLog(@"DEBUG depth: %lu ứng viên:%@ => chọn fmt=%lu (%@) %lux%lu reversed=%d",
+                   (unsigned long)cands.count, ms, (unsigned long)depth.pixelFormat,
+                   (depth.pixelFormat == MTLPixelFormatDepth16Unorm) ? @"16-bit" : @"32-bit",
+                   (unsigned long)depth.width, (unsigned long)depth.height, reversed);
+        }
+    }
 
     if (!gScratch || gScratch.width != color.width || gScratch.height != color.height ||
         gScratch.pixelFormat != cf) {

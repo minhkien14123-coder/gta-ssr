@@ -7,8 +7,7 @@
 //                           phản chiếu mờ theo độ nhám + kéo dọc như đường ướt thật, có TRẦN phản xạ => không bao giờ thành gương
 //   3) kernel "ssr_drops" : giọt mưa trượt/bám trên ống kính, khúc xạ UV     (gScratch2 -> drawable)
 //
-// Ghi chú: không có ma trận camera/environment map của game. SSR chỉ phản chiếu vật thể còn nằm
-// trong color+depth hiện tại; tăng độ bền ở góc xiên nhưng không thể tạo phản chiếu ngoài màn hình.
+// Ghi chú: không có ma trận camera của game nên nhiễu FBM theo toạ độ view-space (tương đối camera).
 // Phần hạt nhựa chính lấy từ gradient độ sáng của texture đường nên bám theo mặt đường thật.
 
 #import <Foundation/Foundation.h>
@@ -27,14 +26,14 @@
 #define SSR_FAR_Z             1000.0f  // far plane của game (ước lượng)
 #define SSR_FOV_Y_DEG         55.0f    // FOV dọc (độ)
 #define SSR_ASSUME_REVERSED_Z 1        // 1 nếu game dùng reversed-Z và không clear depth
-#define SSR_MAX_STEPS         64u      // số bước ray march
-#define SSR_MAX_DISTANCE      72.0f    // quãng đường ray tối đa (view-space)
-#define SSR_FADE_DISTANCE     42.0f    // bắt đầu mờ dần theo khoảng cách
-#define SSR_THICKNESS         0.095f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         2.05f     // độ mạnh phản chiếu (sơn xe dùng nguyên giá trị này; đường được giảm riêng trong shader)
+#define SSR_MAX_STEPS         48u      // số bước ray march
+#define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
+#define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
+#define SSR_THICKNESS         0.075f    // độ dày giả định của vật thể
+#define SSR_INTENSITY         1.9f     // độ mạnh phản chiếu (sơn xe dùng nguyên giá trị này; đường được giảm riêng trong shader)
 #define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
-#define SSR_CAR_MIN_N        -0.35f    // N.y nhỏ nhất của bề mặt cong thân xe
-#define SSR_CAR_MAX_N         0.82f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
+#define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
+#define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
 
 // ---- chống gương: độ nhám + trần phản xạ ----
 #define SSR_SPARKLE           0.8f     // hạt lấp lánh trắng trên nhựa ướt (0 = tắt, 1.2 = nhiều). Giống ảnh mẫu: đường sần, nhiều đốm sáng
@@ -64,9 +63,7 @@
 #define SSR_DRAIN_TIME        4.5f     // thời gian giọt chảy hết sau khi bắt đầu trượt
 #define SSR_DRAIN_HOLD        4.5f     // giữ giọt đứng yên 4.5 giây sau khi tạnh mưa
 #define SSR_SHARP             1.0f     // độ nét phản chiếu sau mưa (0 = như cũ/mờ, 1 = nét tối đa). ssr.ini: sharp=0.7
-#define SSR_LIGHTNING         0        // bật chớp ngẫu nhiên khi bộ dò xác nhận mưa; ssr.ini flash=0 để tắt
-// AUTO là nhận dạng dấu hiệu mưa qua hình ảnh game (không đọc được API thời tiết nội bộ của game).
-// Có thể ép thủ công trong Documents/ssr.ini: rain=1, flash=1, density=2.0, drain=4.5
+#define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
 // ======================================================================
 
 #pragma mark - Log
@@ -366,7 +363,7 @@ static NSString *ssrShaderSource(void) {
         float dzyD = fabs(Pd.z - P0.z);
         float dzyU = fabs(P0.z - Pu.z);
 
-        float edgeJ = 0.14f * L0 + 0.08f; // nới ngưỡng ở góc xiên để không loại quá nhiều thân xe
+        float edgeJ = 0.08f * L0 + 0.05f;
         if (min(dzxR, dzxL) > edgeJ || min(dzyD, dzyU) > edgeJ) return;
 
         float3 dx = (dzxR < dzxL) ? (Pr - P0) : (P0 - Pl);
@@ -403,16 +400,14 @@ static NSString *ssrShaderSource(void) {
         // ---- phân loại bề mặt: sơn xe cong (carMinN..carMaxN) / mặt đường phẳng (> carMaxN) ----
         float ny = N.y;
         float roadHigh = smoothstep(p.carMaxN - 0.05f, p.carMaxN + 0.05f, ny);
-        float paintMid = (1.0f - smoothstep(p.carMaxN - 0.08f, p.carMaxN + 0.05f, ny)) *
-                         smoothstep(-0.55f, -0.18f, ny) * 0.90f +
-                         smoothstep(p.carMinN, p.carMinN + 0.08f, ny) * (1.0f - roadHigh);
+        float paintMid = smoothstep(p.carMinN, p.carMinN + 0.08f, ny) * (1.0f - roadHigh);
         float lumB = luma(base.rgb);
         float mx = max(base.r, max(base.g, base.b));
         float mn = min(base.r, min(base.g, base.b));
         float satur = (mx - mn) / max(mx, 1e-3f);
         float roadness = (1.0f - smoothstep(0.20f, 0.40f, satur)) * (1.0f - smoothstep(0.45f, 0.75f, lumB));
         float roadW = roadHigh * roadness;
-        float paintW = saturate(paintMid + roadHigh * (1.0f - roadness) * 0.35f);
+        float paintW = paintMid + roadHigh * (1.0f - roadness) * 0.35f;
 
         // ---- cân màu sơn bạc/xám: hạn chế thân xe bị chìm và ám xanh trong cảnh giông ----
         // Chỉ tác động vùng bề mặt cong ít bão hòa, không nâng kính/đèn hay màu sơn rực.
@@ -543,7 +538,7 @@ static NSString *ssrShaderSource(void) {
         float strength = 0.0f;
         float roadCap = mix(p.roadMaxRefl, 0.60f, p.sharp);
         float puddleCap = mix(p.puddleMaxRefl, 0.88f, p.sharp);
-        float paintCap = mix(0.42f, 0.78f, p.sharp);   // tăng lượng phản chiếu trên clearcoat để màu môi trường hiện rõ hơn trên sơn xe
+        float paintCap = mix(0.32f, 0.70f, p.sharp);   // tăng lượng phản chiếu trên clearcoat để màu môi trường hiện rõ hơn trên sơn xe
         float maxStr = mix(mix(roadCap, puddleCap, puddle * roadW), paintCap, saturate(paintW));
         float fineN = fbm(wp * 2.3f + float2(11.7f, 4.3f), 3);
         float damp = mix(mix(0.30f, 0.80f, p.sharp), 1.0f, smoothstep(0.30f, 0.70f, 0.6f * lowN + 0.4f * fineN));   // loang lổ: chỗ ẩm nhiều / ít
@@ -1080,7 +1075,7 @@ static float gSharp = SSR_SHARP;               // 0..1: độ nét phản chiế
 static float gSharpMax = SSR_SHARP;
 static float gDestreak = SSR_DESTREAK;
 static NSDate *gIniDate;
-static BOOL  gFlashOn = NO; // flash désactivé par défaut
+static BOOL  gFlashOn = NO; // tắt chớp nhân tạo, kể cả khi ini cũ còn flash=1
 static double gNextFlash = 0.0;
 static double gFlashStart = -100.0;
 
@@ -1122,7 +1117,8 @@ static void ssrReloadConfig(void) {
         } else if ([l hasPrefix:@"drops="]) {
             gDropsUser = ([[l substringFromIndex:6] floatValue] > 0.5f);
         } else if ([l hasPrefix:@"flash="]) {
-            gFlashOn = NO; // bỏ qua flash=1 trong ssr.ini: tắt chớp hoàn toàn
+            // Flash nhân tạo đã bị tắt cố định; bỏ qua cấu hình cũ flash=1.
+            gFlashOn = NO;
         }
     }
 }
@@ -1184,17 +1180,17 @@ static void ssrProbeConsume(uint32_t idx) {
         dryBaseE += (eE - dryBaseE) * 0.008f;
         dryBaseE = MIN(0.012f, MAX(0.0035f, dryBaseE));
     }
-    float enterE = MAX(gThrE * 0.88f, dryBaseE + 0.0018f);
-    float holdE  = MAX(0.0070f, dryBaseE + 0.0012f);
+    float enterE = MAX(gThrE, dryBaseE + 0.0028f);
+    float holdE  = MAX(0.0060f, dryBaseE + 0.0007f);
 
-    // Bật: cần cả dấu hiệu vệt sáng và biến đổi theo thời gian; ngưỡng có thích nghi theo nền khô.
-    // Giữ: ngưỡng thấp hơn để mưa nhẹ/đứng camera không làm hiệu ứng tắt bật liên tục.
-    BOOL enter = (eE > enterE && eT > MAX(0.040f, gThrT * 0.24f)) && canEnable;
-    BOOL hold  = (eE > holdE && eT > 0.045f);
+    // Bật cần đồng thời có nhiều vệt mảnh và chuyển động để hạn chế nhầm mây/cảnh.
+    // Khi đã bật, chỉ cần năng lượng vệt còn đủ: mưa nhẹ hoặc camera đứng yên không bị tắt sớm.
+    BOOL enter = (eE > enterE && eT > MAX(0.050f, gThrT * 0.28f)) && canEnable;
+    BOOL hold  = (eE > holdE);
     BOOL score = gAutoRaining ? hold : enter;
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
-    if (!gAutoRaining && score && (now - since) > 1.4) gAutoRaining = YES;
-    else if (gAutoRaining && !score && (now - lastTrue) > 1.2) gAutoRaining = NO;   // xác nhận tạnh nhanh hơn khi chuyển sang nhiều mây; giữ 4.5s rồi mới chảy
+    if (!gAutoRaining && score && (now - since) > 1.6) gAutoRaining = YES;
+    else if (gAutoRaining && !score && (now - lastTrue) > 1.8) gAutoRaining = NO;   // mất dấu hiệu mưa ổn định; sau đó giữ 4.5s rồi mới chảy
     if (now - lastLog > 2.0) {
         lastLog = now;
         SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f base=%.4f enterE=%.4f holdE=%.4f chờ=%d chặn=%d => %@", eE, eT, Lm, dryBaseE, enterE, holdE,
@@ -1269,14 +1265,14 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     gFrame++;
     if ((gFrame % 120) == 1) ssrReloadConfig();
 
-    // mưa hiệu dụng: theo bộ dò hình ảnh; giữ giọt 4.5s sau khi tạnh rồi mới chảy trong 4.5s.
+    // mưa hiệu dụng: theo chế độ, chuyển mượt (vào 1 giây, ra 2.5 giây)
     {
         static double lastT = 0.0;
         double nowT = CACurrentMediaTime();
         float dt = lastT > 0.0 ? (float)fmin(0.2, nowT - lastT) : 0.016f;
         lastT = nowT;
         BOOL wantRain = (gRainMode == 1) ? YES : (gRainMode == 2) ? NO
-                      : ((gPSOProbe != nil) && gAutoRaining); // AUTO: chỉ bật khi bộ dò đã xác nhận mưa; probe lỗi thì mặc định KHÔ
+                      : ((gPSOProbe != nil) && gAutoRaining); // AUTO dùng tín hiệu mưa trên khung hình; Timecycle XML không chứa weather ID hiện hành
         static float dryHoldRemaining = 0.0f;
         if (wantRain) {
             dryHoldRemaining = SSR_DRAIN_HOLD;

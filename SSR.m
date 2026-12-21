@@ -50,14 +50,14 @@
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
-#define SSR_RAIN_MODE         1        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
-#define SSR_AUTO_E            0.020f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
-#define SSR_AUTO_T            0.50f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
+#define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
+#define SSR_AUTO_E            0.009f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
+#define SSR_AUTO_T            0.30f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
-#define SSR_DROP_EDGE         0.28f    // giọt mưa bám 2 bên màn hình: 0 = phủ cả màn, 0.28 = lấn vào khoảng 1/3 mỗi bên, 0.5 = chỉ sát mép, 0.7 = rất sát mép. ssr.ini: edge=0.4
-#define SSR_DROP_DENSITY      1.0f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
+#define SSR_DROP_EDGE         0.30f    // vùng giữa màn hình để trong và nét (tỉ lệ nửa chiều rộng): 0 = giọt phủ cả màn, 0.30 = giọt phủ ~2/3 màn (chừa 1/3 giữa), 0.5 = chỉ bám 2 bên, 0.7 = sát mép. ssr.ini: edge=0.4
+#define SSR_DROP_DENSITY      1.8f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
 #define SSR_DESTREAK          0.0f     // (đã tắt: bước này làm mờ cả khung hình) // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
 #define SSR_DESTREAK_RADIUS   0.0055f  // bán kính dò vệt (nhân chiều cao màn hình). Vệt to thì tăng lên 0.008
 #define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
@@ -755,7 +755,7 @@ static NSString *ssrShaderSource(void) {
         float edge = 1.0f;
         if (p.dropEdge > 0.01f) {
             float ex = fabs(uv.x - 0.5f) * 2.0f;
-            edge = smoothstep(p.dropEdge, min(p.dropEdge + 0.42f, 0.99f), ex);
+            edge = smoothstep(p.dropEdge, min(p.dropEdge + 0.22f, 0.99f), ex);
             if (edge < 0.01f) { dst.write(float4(destreakRain(src, uv, size, base.rgb, p), base.a), gid); return; }
         }
 
@@ -778,10 +778,10 @@ static NSString *ssrShaderSource(void) {
 
         // Khớp video: giọt li ti dày đặc, giọt vừa thưa, giọt lớn trượt rất ít.
         float dd = p.dropDensity;
-        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.025f * dd);         // giọt lớn trượt (rất hiếm)
-        DropOut b = slideLayer(st, t, 22.0f, 2.0f, 0.06f * dd);          // giọt vừa trượt
-        DropOut c = staticLayer(st, t, 34.0f, 3.0f, 0.07f * dd, 0.15f);  // giọt vừa bám
-        DropOut d = staticLayer(st, t, 60.0f, 4.0f, 0.12f * dd, 0.18f);  // giọt nhỏ
+        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.040f * dd);         // giọt lớn trượt
+        DropOut b = slideLayer(st, t, 22.0f, 2.0f, 0.080f * dd);         // giọt vừa trượt
+        DropOut c = staticLayer(st, t, 34.0f, 3.0f, 0.08f * dd, 0.19f);  // giọt vừa bám
+        DropOut d = staticLayer(st, t, 60.0f, 4.0f, 0.13f * dd, 0.22f);  // giọt nhỏ
         DropOut e = staticLayer(st, t, 110.0f, 5.0f, 0.16f * dd, 0.20f); // giọt li ti
 
         float2 off = a.off + b.off + c.off + d.off + e.off;

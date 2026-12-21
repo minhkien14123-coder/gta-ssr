@@ -29,7 +29,7 @@
 #define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
 #define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         1.6f     // độ mạnh phản chiếu
+#define SSR_INTENSITY         1.9f     // độ mạnh phản chiếu
 #define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
 #define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
 #define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
@@ -40,7 +40,7 @@
 #define SSR_WET_CONTRAST      0.0f     // tăng tương phản nhựa đường ẩm
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
-#define SSR_DROPS_ENABLED     0        // bật giọt mưa trên ống kính (0 = tắt hẳn)
+#define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
 #define SSR_RAIN_AMOUNT       1.0f     // 0..1 lượng mưa trên kính
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 // ======================================================================
@@ -380,7 +380,7 @@ static NSString *ssrShaderSource(void) {
             float2 gradN = float2(fbm(fp + float2(eps, 0.0f), 4) - h0,
                                   fbm(fp + float2(0.0f, eps), 4) - h0) / eps;
             float2 g = gradTex * 3.0f + gradN * 0.35f;
-            float amp = min(p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW, 0.004f);
+            float amp = min(p.roadRough * 0.6f * rough * distFadeN, 0.02f) + min(0.03f * puddle * roadW, 0.004f);
 
             float3 upv = (fabs(N.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
             float3 T = normalize(cross(upv, N));
@@ -439,7 +439,8 @@ static NSString *ssrShaderSource(void) {
 
         float3 refl = float3(0.0f);
         float strength = 0.0f;
-        float baseStr = saturate(F * p.intensity * surfW) * dirFade * surfFade;
+        float maxStr = mix(mix(0.30f, 0.80f, puddle * roadW), 0.28f, saturate(paintW));
+        float baseStr = min(saturate(F * p.intensity * surfW), maxStr) * dirFade * surfFade;
 
         if (hit) {
             float2 e2 = min(hitUV, float2(1.0f) - hitUV);
@@ -449,8 +450,8 @@ static NSString *ssrShaderSource(void) {
             if (strength <= 0.002f) return;
 
             float2 hp = hitUV * size;
-            float rad = clamp(hitT * 0.12f, 0.0f, 6.0f);
-            rad *= mix(0.9f, 0.5f, puddle * roadW);            // vũng nước: mềm, bớt như gương
+            float rad = clamp(hitT * 0.20f, 0.0f, 10.0f);
+            rad *= mix(0.9f, 0.25f, puddle * roadW);           // vũng nước: mềm, bớt như gương
             rad *= mix(1.0f, 0.85f, saturate(paintW));         // sơn xe: mờ mềm như sơn thật
             float2 maxC = size - float2(1.0f);
             float3 acc = src.read(uint2(clamp(hp, float2(0.0f), maxC))).rgb;
@@ -458,7 +459,9 @@ static NSString *ssrShaderSource(void) {
             for (int k = 0; k < 8; ++k) {
                 float2 q = clamp(hp + kTaps[k] * rad, float2(0.0f), maxC);
                 acc += src.read(uint2(q)).rgb;
-                wsum += 1.0f;
+                float2 q2 = clamp(hp + kTaps[k] * rad * 0.5f, float2(0.0f), maxC);
+                acc += src.read(uint2(q2)).rgb;
+                wsum += 2.0f;
             }
             refl = acc / wsum;
         } else {
@@ -477,8 +480,8 @@ static NSString *ssrShaderSource(void) {
         // đèn đường / đèn hậu tán xạ lấp lánh trên nhựa sần
         float rl = luma(refl);
         float glint = smoothstep(0.65f, 1.10f, rl);
-        refl *= 1.0f + 1.6f * glint * rough;
-        strength = saturate(strength * (1.0f + 0.8f * glint * rough));
+        refl *= 1.0f + 1.8f * glint * rough;
+        strength = saturate(strength * (1.0f + 0.9f * glint * rough));
 
         dst.write(float4(mix(wetBase, refl, strength), base.a), gid);
     }
@@ -627,10 +630,10 @@ static NSString *ssrShaderSource(void) {
         float2 st = float2(uv.x * asp, uv.y);
         float t = p.time;
 
-        DropOut a = slideLayer(st, t, 4.0f, 1.0f, 0.70f);
-        DropOut b = slideLayer(st, t, 7.0f, 2.0f, 0.65f);
-        DropOut c = staticLayer(st, t, 15.0f, 3.0f, 0.55f, 0.22f);
-        DropOut d = staticLayer(st, t, 38.0f, 4.0f, 0.50f, 0.22f);
+        DropOut a = slideLayer(st, t, 4.0f, 1.0f, 0.08f);
+        DropOut b = slideLayer(st, t, 7.0f, 2.0f, 0.14f);
+        DropOut c = staticLayer(st, t, 15.0f, 3.0f, 0.20f, 0.14f);
+        DropOut d = staticLayer(st, t, 38.0f, 4.0f, 0.28f, 0.17f);
 
         float2 off = a.off + b.off + c.off + d.off;
         float m = max(max(a.mask, b.mask), max(c.mask, d.mask));

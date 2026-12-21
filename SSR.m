@@ -30,26 +30,26 @@
 #define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
 #define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         1.9f     // độ mạnh phản chiếu
-#define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
+#define SSR_INTENSITY         1.35f    // độ mạnh phản chiếu
+#define SSR_F0                0.035f   // độ phản xạ cơ bản (Fresnel)
 #define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
 #define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
 
 // ---- chống gương: độ nhám + trần phản xạ ----
-#define SSR_ROAD_MAX_REFL     0.38f    // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
-#define SSR_PUDDLE_MAX_REFL   0.55f    // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
-#define SSR_BLUR_BASE         1.5f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
-#define SSR_BLUR_DIST         0.12f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
-#define SSR_STREAK            2.6f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
+#define SSR_ROAD_MAX_REFL     0.20f    // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
+#define SSR_PUDDLE_MAX_REFL   0.34f    // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
+#define SSR_BLUR_BASE         2.6f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
+#define SSR_BLUR_DIST         0.20f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
+#define SSR_STREAK            3.6f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
 
-#define SSR_ROAD_ROUGH        0.55f    // độ nhám hạt nhựa đường (0..1+)
-#define SSR_PUDDLE_AMOUNT     0.45f    // tỉ lệ vũng nước trên mặt đường (0..1)
-#define SSR_WET_DARKEN        0.10f    // độ tối của nhựa đường ẩm
-#define SSR_WET_CONTRAST      0.0f     // tăng tương phản nhựa đường ẩm
+#define SSR_ROAD_ROUGH        0.75f    // độ nhám hạt nhựa đường (0..1+)
+#define SSR_PUDDLE_AMOUNT     0.30f    // tỉ lệ vũng nước trên mặt đường (0..1)
+#define SSR_WET_DARKEN        0.16f    // độ tối của nhựa đường ẩm
+#define SSR_WET_CONTRAST      0.06f    // tăng tương phản nhựa đường ẩm
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
-#define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
-#define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
+#define SSR_DROPS_ENABLED     0        // bật giọt mưa trên ống kính (0 = tắt hẳn)
+#define SSR_RAIN_MODE         2        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
 #define SSR_AUTO_E            0.020f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
 #define SSR_AUTO_T            0.50f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
@@ -491,7 +491,8 @@ static NSString *ssrShaderSource(void) {
         float3 refl = float3(0.0f);
         float strength = 0.0f;
         float maxStr = mix(mix(p.roadMaxRefl, p.puddleMaxRefl, puddle * roadW), 0.28f, saturate(paintW));
-        float damp = mix(0.55f, 1.0f, smoothstep(0.25f, 0.75f, lowN));   // loang lổ: chỗ ẩm nhiều / ít
+        float fineN = fbm(wp * 2.3f + float2(11.7f, 4.3f), 3);
+        float damp = mix(0.30f, 1.0f, smoothstep(0.30f, 0.70f, 0.6f * lowN + 0.4f * fineN));   // loang lổ: chỗ ẩm nhiều / ít
         float baseStr = min(saturate(F * p.intensity * surfW * mix(1.0f, damp, roadW)), maxStr) * dirFade * surfFade;
 
         if (hit) {
@@ -503,11 +504,11 @@ static NSString *ssrShaderSource(void) {
 
             // bán kính mờ (pixel): nền + theo khoảng cách + theo độ nhám hạt nhựa
             float rr = (p.blurBase + p.blurDist * hitT) * size.y * 0.002f;
-            rr *= mix(1.0f, 0.55f, puddle * roadW);            // vũng nước: nét hơn nhưng vẫn mềm
+            rr *= mix(1.0f, 0.80f, puddle * roadW);            // vũng nước: hơi nét hơn nhưng vẫn mềm (không thành gương)
             rr *= mix(1.0f, 0.60f, saturate(paintW));          // sơn xe: nét hơn đường
             rr *= 1.0f + 0.6f * rough * p.roadRough;           // nhựa sần: tán xạ rộng hơn
             rr = clamp(rr, 1.0f, 56.0f);
-            float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.5f * puddle);
+            float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.3f * puddle);
             refl = gatherRefl(src, hitUV, rr, stretch, jitter, p);
         } else {
             // tia thoát lên trời: vũng nước phản chiếu màu bầu trời
@@ -530,6 +531,9 @@ static NSString *ssrShaderSource(void) {
         refl *= 1.0f + 1.8f * glint * rough;
         strength = saturate(strength * (1.0f + 0.9f * glint * rough));
 
+        float rlum = luma(refl);
+        refl = mix(float3(rlum), refl, 0.80f) * mix(0.85f, 1.0f, glint);   // giảm bão hoà + hơi tối, đèn sáng vẫn lấp lánh
+        strength *= 1.0f - 0.35f * (1.0f - glint) * roadW;                 // vùng không có nguồn sáng: phản chiếu mờ nhạt hơn
         dst.write(float4(mix(wetBase, refl, strength), base.a), gid);
     }
 
@@ -1094,7 +1098,7 @@ static NSString *rainTitle(void) {
 
 static UIButton *gToggleBtn;
 
-static void installToggleButton(void) {
+__attribute__((unused)) static void installToggleButton(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gToggleBtn) return;
         UIWindow *win = nil;
@@ -1403,7 +1407,7 @@ __attribute__((constructor)) static void ssr_init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         fixExistingLayers();
         installMetalHooks();
-        installToggleButton();
+        // installToggleButton();   // nút MƯA góc phải: đã tắt
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         fixExistingLayers();

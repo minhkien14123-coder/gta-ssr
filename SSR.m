@@ -60,7 +60,8 @@
 #define SSR_DROP_DENSITY      1.8f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
 #define SSR_DESTREAK          0.0f     // (đã tắt: bước này làm mờ cả khung hình) // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
 #define SSR_DESTREAK_RADIUS   0.0055f  // bán kính dò vệt (nhân chiều cao màn hình). Vệt to thì tăng lên 0.008
-#define SSR_DRAIN_TIME        4.5f     // giây: hết mưa -> giọt trên kính chảy xuống hết (ssr.ini: drain=5)
+#define SSR_DRAIN_TIME        4.5f     // thời gian giọt chảy hết sau khi bắt đầu trượt
+#define SSR_DRAIN_HOLD        4.5f     // giữ giọt đứng yên 4.5 giây sau khi tạnh mưa
 #define SSR_SHARP             1.0f     // độ nét phản chiếu sau mưa (0 = như cũ/mờ, 1 = nét tối đa). ssr.ini: sharp=0.7
 #define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
 // ======================================================================
@@ -407,6 +408,17 @@ static NSString *ssrShaderSource(void) {
         float roadness = (1.0f - smoothstep(0.20f, 0.40f, satur)) * (1.0f - smoothstep(0.45f, 0.75f, lumB));
         float roadW = roadHigh * roadness;
         float paintW = paintMid + roadHigh * (1.0f - roadness) * 0.35f;
+
+        // ---- cân màu sơn bạc/xám: hạn chế thân xe bị chìm và ám xanh trong cảnh giông ----
+        // Chỉ tác động vùng bề mặt cong ít bão hòa, không nâng kính/đèn hay màu sơn rực.
+        float neutralPaint = 1.0f - smoothstep(0.10f, 0.25f, satur);
+        float midTonePaint = smoothstep(0.08f, 0.22f, lumB) * (1.0f - smoothstep(0.58f, 0.78f, lumB));
+        float silverMask = saturate(paintW) * neutralPaint * midTonePaint;
+        float neutralLuma = luma(base.rgb);
+        float3 neutralSilver = mix(base.rgb, float3(neutralLuma), 0.18f);
+        neutralSilver = min(neutralSilver * 1.10f + float3(0.008f), float3(1.0f));
+        base.rgb = mix(base.rgb, neutralSilver, silverMask);
+        if (silverMask > 0.001f) dst.write(base, gid);
         if (roadW + paintW < 0.01f) return;
 
         // ---- puddle mask: độ tối luminance + FBM ----
@@ -1243,15 +1255,24 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         lastT = nowT;
         BOOL wantRain = (gRainMode == 1) ? YES : (gRainMode == 2) ? NO
                       : ((gPSOProbe == nil || gAutoRaining) ? YES : NO);
+        static float dryHoldRemaining = 0.0f;
         if (wantRain) {
+            dryHoldRemaining = SSR_DRAIN_HOLD;
             if (gRainAmt <= 0.001f) gDrain = 0.0f;   // mưa mới: kính bắt đầu từ trạng thái ướt đầy đủ
             // đang mưa: giọt hiện lên trong 1s, nếu đang chảy dở thì kéo ngược lại
             gRainAmt = MIN(1.0f, gRainAmt + dt / 1.0f);
             gDrain   = MAX(0.0f, gDrain - dt / 1.0f);
         } else if (gRainAmt > 0.001f) {
-            // tạnh mưa: giữ giọt trên kính, cho chảy xuống hết trong gDrainTime giây rồi mới tắt
-            gDrain = MIN(1.0f, gDrain + dt / gDrainTime);
-            if (gDrain >= 1.0f) { gRainAmt = 0.0f; }
+            // vừa tạnh: giữ nguyên các giọt 4.5 giây, sau đó mới cho chúng trượt chậm xuống
+            if (dryHoldRemaining > 0.0f) {
+                dryHoldRemaining = MAX(0.0f, dryHoldRemaining - dt);
+                gDrain = 0.0f;
+            } else {
+                gDrain = MIN(1.0f, gDrain + dt / gDrainTime);
+                if (gDrain >= 1.0f) { gRainAmt = 0.0f; }
+            }
+        } else {
+            dryHoldRemaining = SSR_DRAIN_HOLD;
         }
         // phản chiếu: lúc mưa / kính còn ướt giữ như cũ; kính sạch rồi thì nét dần
         BOOL glassWet = (gRainAmt > 0.001f) && (gDrain < 0.6f);

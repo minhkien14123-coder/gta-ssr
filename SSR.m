@@ -24,14 +24,14 @@
 #define SSR_NEAR_Z            0.1f     // near plane của game (ước lượng)
 #define SSR_FAR_Z             1000.0f  // far plane của game (ước lượng)
 #define SSR_FOV_Y_DEG         55.0f    // FOV dọc (độ)
-#define SSR_ASSUME_REVERSED_Z 0        // 1 nếu game dùng reversed-Z và không clear depth
-#define SSR_MAX_STEPS         24u      // số bước ray march
-#define SSR_MAX_DISTANCE      90.0f    // quãng đường ray tối đa (view-space)
+#define SSR_ASSUME_REVERSED_Z 1        // 1 nếu game dùng reversed-Z và không clear depth
+#define SSR_MAX_STEPS         32u      // số bước ray march
+#define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
 #define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         1.75f     // độ mạnh phản chiếu
-#define SSR_F0                0.07f    // độ phản xạ cơ bản (Fresnel)
-#define SSR_CAR_MIN_N         0.25f    // N.y nhỏ nhất của bề mặt cong thân xe
+#define SSR_INTENSITY         2.2f     // độ mạnh phản chiếu
+#define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
+#define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
 #define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
 
 #define SSR_ROAD_ROUGH        0.55f    // độ nhám hạt nhựa đường (0..1+)
@@ -39,7 +39,7 @@
 #define SSR_WET_DARKEN        0.28f    // độ tối của nhựa đường ẩm
 #define SSR_WET_CONTRAST      0.25f    // tăng tương phản nhựa đường ẩm
 
-#define SSR_DROPS_ENABLED     0        // bật giọt mưa trên ống kính
+#define SSR_DROPS_ENABLED     0        // bật giọt mưa trên ống kính (0 = tắt hẳn)
 #define SSR_RAIN_AMOUNT       1.0f     // 0..1 lượng mưa trên kính
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 // ======================================================================
@@ -333,13 +333,21 @@ static NSString *ssrShaderSource(void) {
         float distFadeN = 1.0f - smoothstep(18.0f, 70.0f, L0);
         float3 Nr = N;
         if (roadW > 0.01f) {
+            uint xl = (gid.x > 0u) ? gid.x - 1u : 0u;
+            uint xr = min(gid.x + 1u, W - 1u);
+            uint yu = (gid.y > 0u) ? gid.y - 1u : 0u;
+            uint yd = min(gid.y + 1u, H - 1u);
+            float gx = luma(src.read(uint2(xr, gid.y)).rgb) - luma(src.read(uint2(xl, gid.y)).rgb);
+            float gy = luma(src.read(uint2(gid.x, yd)).rgb) - luma(src.read(uint2(gid.x, yu)).rgb);
+            float2 gradTex = float2(gx, gy);
+
             float2 fp = wp * 14.0f;
             float eps = 0.05f;
             float h0 = fbm(fp, 4);
             float2 gradN = float2(fbm(fp + float2(eps, 0.0f), 4) - h0,
                                   fbm(fp + float2(0.0f, eps), 4) - h0) / eps;
-            float2 g = gradN * 0.35f;
-            float amp = min(p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW, 0.04f);
+            float2 g = gradTex * 3.0f + gradN * 0.35f;
+            float amp = min(p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW, 0.004f);
 
             float3 upv = (fabs(N.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
             float3 T = normalize(cross(upv, N));
@@ -360,7 +368,7 @@ static NSString *ssrShaderSource(void) {
         float jitter = fract(52.9829189f * fract(dot(float2(gid) + float(p.frameIndex % 64u) * 5.588238f,
                                                      float2(0.06711056f, 0.00583715f))));
         float3 O = P0 + N * (0.01f * L0 + 0.02f);
-        float stepLen = max(0.1f, L0 * 0.02f) * (0.6f + 0.8f * jitter);
+        float stepLen = max(0.05f, L0 * 0.012f) * (0.35f + 1.3f * jitter);
         float t = 0.0f;
         float prevT = 0.0f;
         bool hit = false;
@@ -370,7 +378,7 @@ static NSString *ssrShaderSource(void) {
         for (uint i = 0u; i < p.maxSteps; ++i) {
             prevT = t;
             t += stepLen;
-            stepLen *= 1.12f;
+            stepLen *= 1.07f;
             if (t > p.maxDistance) break;
             float2 uvQ;
             bool ok;
@@ -409,7 +417,7 @@ static NSString *ssrShaderSource(void) {
             float2 hp = hitUV * size;
             float rad = clamp(hitT * 0.12f, 0.0f, 6.0f);
             rad *= mix(0.9f, 0.2f, puddle * roadW);            // vũng nước: nét như gương
-            rad *= mix(1.0f, 0.95f, saturate(paintW));          // sơn xe: bóng mượt
+            rad *= mix(1.0f, 0.3f, saturate(paintW));          // sơn xe: bóng mượt
             float2 maxC = size - float2(1.0f);
             float3 acc = src.read(uint2(clamp(hp, float2(0.0f), maxC))).rgb;
             float wsum = 1.0f;
@@ -568,7 +576,7 @@ static NSString *ssrShaderSource(void) {
 
         float4 base = src.sample(smp, uv, level(0.0f));
 
-        // độ sáng toàn cảnh: chỉ dùng để chỉnh độ sáng điểm highlight (giọt mưa luôn hiện)
+        // độ sáng toàn cảnh: nắng gắt -> ẩn giọt mưa; mưa/hoàng hôn/đêm -> hiện rõ
         float gl = 0.0f;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) {
@@ -577,7 +585,7 @@ static NSString *ssrShaderSource(void) {
             }
         }
         gl /= 9.0f;
-        float vis = p.dropStrength * saturate(p.rain);
+        float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.45f, 0.70f, gl));
         if (vis < 0.01f) { dst.write(base, gid); return; }
         float night = 1.0f - smoothstep(0.20f, 0.60f, gl);
 
@@ -738,8 +746,10 @@ static BOOL buildPipeline(void) {
 
     gPSO = makePSO(lib, @"ssr");
     if (!gPSO) return NO;
+#if SSR_DROPS_ENABLED
     gPSODrops = makePSO(lib, @"ssr_drops");
     if (!gPSODrops) SSRLog(@"Hiệu ứng giọt mưa bị tắt do lỗi pipeline, SSR vẫn chạy bình thường");
+#endif
     return YES;
 }
 

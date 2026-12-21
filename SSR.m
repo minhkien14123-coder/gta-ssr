@@ -52,7 +52,7 @@
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
 #define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
 #define SSR_AUTO_E            0.010f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
-#define SSR_AUTO_T            0.40f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
+#define SSR_AUTO_T            0.50f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
@@ -1122,14 +1122,17 @@ static void ssrProbeConsume(uint32_t idx) {
     static float eL;
     static double startT, blockUntil;
     if (startT == 0.0) { startT = now; eL = Lm; }
-    if (fabsf(Lm - eL) > 0.03f) blockUntil = now + 5.0;
+    if (fabsf(Lm - eL) > 0.08f) blockUntil = now + 3.0;   // chỉ chặn khi đổi cảnh thật sự (log: vào game nhảy 0.2-0.4, camera đi lại chỉ ~0.03)
     eL += (Lm - eL) * 0.05f;
     BOOL canEnable = (now - startT) > 30.0 && now > blockUntil;
 
-    BOOL score = (eE > gThrE) && (eT > gThrT) && (gAutoRaining || canEnable);
+    // Hai luật (theo số đo trong log): mưa rõ = nhiều vệt sáng (E cao) và có nhấp nháy nhẹ (camera đứng yên T chỉ ~0.15-0.3);
+    // mưa yếu = E vừa nhưng nhấp nháy mạnh. Trời quang E chỉ ~0.003-0.008, màn hình tĩnh (menu) thì T = 0.
+    BOOL rainy = ((eE > gThrE * 1.35f) && (eT > 0.10f)) || ((eE > gThrE) && (eT > gThrT));
+    BOOL score = rainy && (gAutoRaining || canEnable);
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
-    if (!gAutoRaining && score && (now - since) > 3.0) gAutoRaining = YES;
-    else if (gAutoRaining && !score && (now - lastTrue) > 4.0) gAutoRaining = NO;
+    if (!gAutoRaining && score && (now - since) > 2.5) gAutoRaining = YES;
+    else if (gAutoRaining && !score && (now - lastTrue) > 8.0) gAutoRaining = NO;   // giữ lâu hơn để không nhấp nháy bật/tắt
     if (now - lastLog > 2.0) {
         lastLog = now;
         SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f (ngưỡng E>%.3f T>%.2f) chờ=%d chặn=%d => %@", eE, eT, Lm, gThrE, gThrT,

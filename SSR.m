@@ -37,10 +37,10 @@
 
 // ---- chống gương: độ nhám + trần phản xạ ----
 #define SSR_SPARKLE           0.8f     // hạt lấp lánh trắng trên nhựa ướt (0 = tắt, 1.2 = nhiều). Giống ảnh mẫu: đường sần, nhiều đốm sáng
-#define SSR_ROAD_MAX_REFL     0.26f   // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
-#define SSR_PUDDLE_MAX_REFL   0.82f   // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
-#define SSR_BLUR_BASE         2.6f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
-#define SSR_BLUR_DIST         0.20f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
+#define SSR_ROAD_MAX_REFL     0.34f   // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
+#define SSR_PUDDLE_MAX_REFL   0.90f   // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
+#define SSR_BLUR_BASE         1.75f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
+#define SSR_BLUR_DIST         0.13f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
 #define SSR_STREAK            3.6f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
 
 #define SSR_ROAD_ROUGH        0.75f    // độ nhám hạt nhựa đường (0..1+)
@@ -51,8 +51,8 @@
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
 #define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
-#define SSR_AUTO_E            0.010f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
-#define SSR_AUTO_T            0.50f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
+#define SSR_AUTO_E            0.0085f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
+#define SSR_AUTO_T            0.20f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
@@ -1157,30 +1157,30 @@ static void ssrProbeConsume(uint32_t idx) {
     eT += (T - eT) * 0.08f;
     double now = CACurrentMediaTime();
 
-    // Chống nhận nhầm khi vào game / chuyển cảnh: (1) chờ 30 giây đầu, (2) độ sáng cả khung đổi nhanh
+    // Chống nhận nhầm khi vào game / chuyển cảnh: (1) chờ 6 giây đầu, (2) độ sáng cả khung đổi nhanh
     // (mờ dần, cắt cảnh, tải màn) thì chặn bật mưa thêm 5 giây. Mưa đã bật thì không bị chặn tắt.
     static float eL;
     static double startT, blockUntil;
     if (startT == 0.0) { startT = now; eL = Lm; }
     if (fabsf(Lm - eL) > 0.08f) blockUntil = now + 3.0;   // chỉ chặn khi đổi cảnh thật sự (log: vào game nhảy 0.2-0.4, camera đi lại chỉ ~0.03)
     eL += (Lm - eL) * 0.05f;
-    BOOL canEnable = (now - startT) > 35.0 && now > blockUntil;
+    BOOL canEnable = (now - startT) > 6.0 && now > blockUntil;
 
-    // Hai luật (theo số đo trong log): mưa rõ = nhiều vệt sáng (E cao) và có nhấp nháy nhẹ (camera đứng yên T chỉ ~0.15-0.3);
+    // Hai luật: dò vệt mưa sáng và biến đổi theo thời gian; ngưỡng thấp hơn để nhận được cả mưa nhẹ và mưa giông;
     // mưa yếu = E vừa nhưng nhấp nháy mạnh. Trời quang E chỉ ~0.003-0.008, màn hình tĩnh (menu) thì T = 0.
-    BOOL rainy = ((eE > gThrE * 1.50f) && (eT > 0.18f)) || ((eE > gThrE * 1.10f) && (eT > gThrT));
-    // Vào mưa: luật chặt (rainy + hết thời gian chờ/chặn). Đang mưa: chỉ cần còn vệt sáng + còn chuyển động (nới hơn,
-    // để lúc đứng yên không bị tắt nhầm); trời quang E<~0.0075, menu tĩnh T=0.
+    BOOL rainy = ((eE > gThrE * 1.00f) && (eT > 0.12f)) || ((eE > gThrE * 1.25f) && (eT > gThrT));
+    // Vào mưa: xác nhận trong 2 giây sau warm-up. Đang mưa: dùng ngưỡng giữ thấp hơn để tránh tắt nhầm,
+    // để lúc đứng yên không bị tắt nhầm); trời quang thường E<~0.0075, menu tĩnh T=0.
     BOOL enter = rainy && canEnable;
-    BOOL hold  = (eE > gThrE * 1.05f) && (eT > 0.12f);
+    BOOL hold  = (eE > gThrE * 0.78f) && (eT > 0.08f);
     BOOL score = gAutoRaining ? (enter || hold) : enter;
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
-    if (!gAutoRaining && score && (now - since) > 4.0) gAutoRaining = YES;
-    else if (gAutoRaining && !score && (now - lastTrue) > 3.5) gAutoRaining = NO;   // tạnh ~3.5s -> bắt đầu chảy nước
+    if (!gAutoRaining && score && (now - since) > 2.0) gAutoRaining = YES;
+    else if (gAutoRaining && !score && (now - lastTrue) > 7.0) gAutoRaining = NO;   // tạnh ~7s -> bắt đầu chảy nước
     if (now - lastLog > 2.0) {
         lastLog = now;
         SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f (ngưỡng E>%.3f T>%.2f) chờ=%d chặn=%d => %@", eE, eT, Lm, gThrE, gThrT,
-               (now - startT) <= 30.0, now <= blockUntil, gAutoRaining ? @"ĐANG MƯA" : @"không mưa");
+               (now - startT) <= 6.0, now <= blockUntil, gAutoRaining ? @"ĐANG MƯA" : @"không mưa");
     }
 }
 

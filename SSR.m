@@ -56,7 +56,7 @@
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
-#define SSR_DROP_EDGE         0.50f    // giọt mưa chỉ bám 2 bên màn hình: 0 = phủ cả màn, 0.5 = chỉ ~1/4 mỗi bên, 0.7 = sát mép hơn. ssr.ini: edge=0.4
+#define SSR_DROP_EDGE         0.28f    // giọt mưa bám 2 bên màn hình: 0 = phủ cả màn, 0.28 = lấn vào khoảng 1/3 mỗi bên, 0.5 = chỉ sát mép, 0.7 = rất sát mép. ssr.ini: edge=0.4
 #define SSR_DROP_DENSITY      1.0f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
 #define SSR_DESTREAK          0.0f     // (đã tắt: bước này làm mờ cả khung hình) // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
 #define SSR_DESTREAK_RADIUS   0.0055f  // bán kính dò vệt (nhân chiều cao màn hình). Vệt to thì tăng lên 0.008
@@ -518,21 +518,28 @@ static NSString *ssrShaderSource(void) {
         float roadK = mix(1.0f, 0.5f, saturate(roadW * (1.0f - puddle)));   // chỉ giảm phản xạ trên đường khô-ẩm; vũng và sơn xe giữ nguyên
         float baseStr = min(saturate(F * p.intensity * surfW * roadK * mix(1.0f, damp, roadW)), maxStr) * dirFade * surfFade;
 
+        float nearK = 0.0f;   // vật phản chiếu ở gần mặt đường (xe, cột, người): mạnh và nét hơn, cảnh xa vẫn mờ
         if (hit) {
+            nearK = (1.0f - smoothstep(8.0f, 32.0f, hitT)) * saturate(roadW) * (1.0f - puddle);   // xe, cây, cột gần: phản chiếu rõ như vũng nước
             float2 e2 = min(hitUV, float2(1.0f) - hitUV);
             float edgeFade = smoothstep(0.0f, 0.10f, min(e2.x, e2.y));
             float distFade = 1.0f - smoothstep(p.fadeDistance, p.maxDistance, hitT);
-            strength = baseStr * edgeFade * distFade;
+            float dampN = mix(damp, 1.0f, nearK);
+            float roadKN = mix(roadK, 1.0f, nearK);
+            float capN = mix(maxStr, p.puddleMaxRefl, nearK);
+            float baseN = min(saturate(F * p.intensity * surfW * roadKN * mix(1.0f, dampN, roadW)), capN) * dirFade * surfFade;
+            strength = baseN * edgeFade * distFade;
             if (strength <= 0.002f) return;
 
             // bán kính mờ (pixel): nền + theo khoảng cách + theo độ nhám hạt nhựa
             float pk = saturate(paintW);                        // xe giữ độ nét như bản gốc (1.5 / 0.12), đường dùng độ mờ mới
             float rr = (mix(p.blurBase, 1.5f, pk) + mix(p.blurDist, 0.12f, pk) * hitT) * size.y * 0.002f;
             rr *= mix(1.0f, 0.30f, puddle * roadW);            // vũng nước: phản chiếu khá nét như ảnh mẫu, đường vẫn mờ
+            rr *= mix(1.0f, 0.30f, nearK);                     // bóng xe/vật gần trên đường: nét như vũng nước
             rr *= mix(1.0f, 0.60f, saturate(paintW));          // sơn xe: nét hơn đường
-            rr *= 1.0f + 0.6f * rough * p.roadRough;           // nhựa sần: tán xạ rộng hơn
+            rr *= 1.0f + 0.6f * rough * (1.0f - nearK) * p.roadRough;   // nhựa sần: tán xạ rộng hơn (vật gần thì không)
             rr = clamp(rr, 1.0f, 56.0f);
-            float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.85f * puddle);
+            float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.85f * puddle) * (1.0f - 0.85f * nearK);
             refl = gatherRefl(src, hitUV, rr, stretch, jitter, p);
         } else {
             // tia thoát lên trời: vũng nước phản chiếu màu bầu trời
@@ -557,8 +564,8 @@ static NSString *ssrShaderSource(void) {
 
         float rlum = luma(refl);
         float3 reflRoad = mix(float3(rlum), refl, 0.80f) * mix(0.85f, 1.0f, glint);   // giảm bão hoà + hơi tối, đèn sáng vẫn lấp lánh
-        refl = mix(refl, reflRoad, saturate(rough));                                  // chỉ áp cho nhựa đường sần; vũng nước và xe giữ nguyên màu
-        strength *= 1.0f - 0.35f * (1.0f - glint) * rough;                 // vùng không có nguồn sáng: phản chiếu mờ nhạt hơn
+        refl = mix(refl, reflRoad, saturate(rough) * (1.0f - 0.85f * nearK));         // chỉ áp cho nhựa đường sần; bóng xe giữ màu, vũng nước giữ nguyên
+        strength *= 1.0f - 0.35f * (1.0f - glint) * rough * (1.0f - nearK);        // vùng không có nguồn sáng: phản chiếu mờ nhạt hơn (trừ vật gần)
         dst.write(float4(mix(wetBase, refl, strength), base.a), gid);
     }
 

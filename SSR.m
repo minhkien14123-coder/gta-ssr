@@ -26,10 +26,10 @@
 #define SSR_FAR_Z             1000.0f  // far plane của game (ước lượng)
 #define SSR_FOV_Y_DEG         55.0f    // FOV dọc (độ)
 #define SSR_ASSUME_REVERSED_Z 1        // 1 nếu game dùng reversed-Z và không clear depth
-#define SSR_MAX_STEPS         32u      // số bước ray march
+#define SSR_MAX_STEPS         48u      // số bước ray march
 #define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
-#define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
+#define SSR_THICKNESS         0.075f    // độ dày giả định của vật thể
 #define SSR_INTENSITY         1.9f     // độ mạnh phản chiếu (sơn xe dùng nguyên giá trị này; đường được giảm riêng trong shader)
 #define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
 #define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
@@ -41,7 +41,7 @@
 #define SSR_PUDDLE_MAX_REFL   0.90f   // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
 #define SSR_BLUR_BASE         1.75f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
 #define SSR_BLUR_DIST         0.13f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
-#define SSR_STREAK            3.6f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
+#define SSR_STREAK            1.8f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
 
 #define SSR_ROAD_ROUGH        0.75f    // độ nhám hạt nhựa đường (0..1+)
 #define SSR_PUDDLE_AMOUNT     0.42f   // tỉ lệ vũng nước trên mặt đường (0..1)
@@ -493,7 +493,7 @@ static NSString *ssrShaderSource(void) {
         float jitter = fract(52.9829189f * fract(dot(float2(gid) + float(p.frameIndex % 64u) * 5.588238f,
                                                      float2(0.06711056f, 0.00583715f))));
         float3 O = P0 + N * (0.01f * L0 + 0.02f);
-        float stepLen = max(0.05f, L0 * 0.012f) * (0.35f + 1.3f * jitter);
+        float stepLen = max(0.035f, L0 * 0.009f) * (0.35f + 1.0f * jitter);
         float t = 0.0f;
         float prevT = 0.0f;
         bool hit = false;
@@ -503,7 +503,7 @@ static NSString *ssrShaderSource(void) {
         for (uint i = 0u; i < p.maxSteps; ++i) {
             prevT = t;
             t += stepLen;
-            stepLen *= 1.07f;
+            stepLen *= 1.045f;
             if (t > p.maxDistance) break;
             float2 uvQ;
             bool ok;
@@ -522,8 +522,14 @@ static NSString *ssrShaderSource(void) {
                 }
                 float2 uvH;
                 bool okH;
-                rayDiff(O, R, hi, depth, p, uvH, okH);
-                if (okH) { hit = true; hitUV = uvH; hitT = hi; }
+                float finalDiff = rayDiff(O, R, hi, depth, p, uvH, okH);
+                // Reject false hits on depth edges: these commonly create long horizontal/diagonal bands.
+                float hitTolerance = max(p.thickness * 1.5f, 0.06f);
+                if (okH && finalDiff > 0.0f && finalDiff < hitTolerance) {
+                    hit = true;
+                    hitUV = uvH;
+                    hitT = hi;
+                }
                 break;
             }
         }

@@ -51,8 +51,8 @@
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
 #define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
-#define SSR_AUTO_E            0.009f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
-#define SSR_AUTO_T            0.30f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
+#define SSR_AUTO_E            0.010f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
+#define SSR_AUTO_T            0.40f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
@@ -710,6 +710,9 @@ static NSString *ssrShaderSource(void) {
             e = clamp(lc - bg, 0.0f, 0.35f);
         }
         outE[gid.y * 96u + gid.x] = e;
+        // độ sáng trung bình mỗi ô: để phát hiện chuyển cảnh/mờ dần khi vào game (không tính là mưa)
+        constexpr sampler s0(coord::normalized, address::clamp_to_edge, filter::linear);
+        outE[96u * 54u + gid.y * 96u + gid.x] = luma(src.sample(s0, uv, level(0.0f)).rgb);
     }
 
     // Xoá vệt mưa mảnh sáng của game: lấy "nền" = min của max(từng cặp đối xứng). Đường mảnh sáng (mọi hướng) bị loại,
@@ -954,7 +957,7 @@ static BOOL buildPipeline(void) {
     gPSOProbe = makePSO(lib, @"ssr_probe");
     if (gPSOProbe) {
         for (int i = 0; i < 3; i++)
-            gProbeBuf[i] = [gDev newBufferWithLength:SSR_PROBE_W * SSR_PROBE_H * sizeof(float)
+            gProbeBuf[i] = [gDev newBufferWithLength:SSR_PROBE_W * SSR_PROBE_H * sizeof(float) * 2
                                              options:MTLResourceStorageModeShared];
         if (!gProbeBuf[0] || !gProbeBuf[1] || !gProbeBuf[2]) gPSOProbe = nil;
     }
@@ -1096,13 +1099,15 @@ static void ssrProbeConsume(uint32_t idx) {
     if (!bf) return;
     const float *e = (const float *)bf.contents;
     const uint32_t n = SSR_PROBE_W * SSR_PROBE_H;
-    double sum = 0.0, dsum = 0.0;
+    double sum = 0.0, dsum = 0.0, lsum = 0.0;
     BOOL have = gHavePrev;
     for (uint32_t i = 0; i < n; i++) {
         sum += e[i];
+        lsum += e[n + i];
         if (have) dsum += fabsf(e[i] - gPrevE[i]);
         gPrevE[i] = e[i];
     }
+    float Lm = (float)(lsum / n);
     gHavePrev = YES;
     float E = (float)(sum / n);
     float T = have ? (float)(dsum / n) / (E + 0.004f) : 0.0f;
@@ -1111,14 +1116,24 @@ static void ssrProbeConsume(uint32_t idx) {
     eE += (E - eE) * 0.08f;
     eT += (T - eT) * 0.08f;
     double now = CACurrentMediaTime();
-    BOOL score = (eE > gThrE) && (eT > gThrT);
+
+    // Chống nhận nhầm khi vào game / chuyển cảnh: (1) chờ 30 giây đầu, (2) độ sáng cả khung đổi nhanh
+    // (mờ dần, cắt cảnh, tải màn) thì chặn bật mưa thêm 5 giây. Mưa đã bật thì không bị chặn tắt.
+    static float eL;
+    static double startT, blockUntil;
+    if (startT == 0.0) { startT = now; eL = Lm; }
+    if (fabsf(Lm - eL) > 0.03f) blockUntil = now + 5.0;
+    eL += (Lm - eL) * 0.05f;
+    BOOL canEnable = (now - startT) > 30.0 && now > blockUntil;
+
+    BOOL score = (eE > gThrE) && (eT > gThrT) && (gAutoRaining || canEnable);
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
-    if (!gAutoRaining && score && (now - since) > 1.0) gAutoRaining = YES;
+    if (!gAutoRaining && score && (now - since) > 3.0) gAutoRaining = YES;
     else if (gAutoRaining && !score && (now - lastTrue) > 4.0) gAutoRaining = NO;
     if (now - lastLog > 2.0) {
         lastLog = now;
-        SSRLog(@"auto mưa: E=%.4f T=%.2f (ngưỡng E>%.3f T>%.2f) => %@", eE, eT, gThrE, gThrT,
-               gAutoRaining ? @"ĐANG MƯA" : @"không mưa");
+        SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f (ngưỡng E>%.3f T>%.2f) chờ=%d chặn=%d => %@", eE, eT, Lm, gThrE, gThrT,
+               (now - startT) <= 30.0, now <= blockUntil, gAutoRaining ? @"ĐANG MƯA" : @"không mưa");
     }
 }
 

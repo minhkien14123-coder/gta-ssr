@@ -576,7 +576,7 @@ static NSString *ssrShaderSource(void) {
         if (r.x > density) return o;
 
         float life = 0.5f + 0.5f * sin(t * (0.04f + 0.08f * r.y) * 6.283f + r.z * 6.283f);
-        float vis = smoothstep(0.2f, 0.55f, life);
+        float vis = 0.8f + 0.2f * smoothstep(0.2f, 0.55f, life);
         float shake = pow(saturate(sin(t * 1.3f + r.x * 60.0f)), 6.0f);
         float2 jit = 0.04f * shake * float2(sin(t * 45.0f + r.y * 50.0f), cos(t * 39.0f + r.z * 50.0f));
         float2 pos = float2(0.5f) + (r.yz - 0.5f) * 0.35f + jit;
@@ -632,8 +632,8 @@ static NSString *ssrShaderSource(void) {
 
         DropOut a = slideLayer(st, t, 4.0f, 1.0f, 0.08f);
         DropOut b = slideLayer(st, t, 7.0f, 2.0f, 0.14f);
-        DropOut c = staticLayer(st, t, 15.0f, 3.0f, 0.20f, 0.14f);
-        DropOut d = staticLayer(st, t, 38.0f, 4.0f, 0.28f, 0.17f);
+        DropOut c = staticLayer(st, t, 15.0f, 3.0f, 0.30f, 0.14f);
+        DropOut d = staticLayer(st, t, 38.0f, 4.0f, 0.38f, 0.17f);
 
         float2 off = a.off + b.off + c.off + d.off;
         float m = max(max(a.mask, b.mask), max(c.mask, d.mask));

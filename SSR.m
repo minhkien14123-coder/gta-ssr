@@ -6,8 +6,10 @@
 //   2) kernel "ssr"       : nhựa đường ướt + puddle mask + micro-bump + SSR  (gScratch -> gScratch2)
 //                           phản chiếu mờ theo độ nhám + kéo dọc như đường ướt thật, có TRẦN phản xạ => không bao giờ thành gương
 //   3) kernel "ssr_drops" : giọt mưa trượt/bám trên ống kính, khúc xạ UV     (gScratch2 -> drawable)
+//                           + lớp giọt kiểu QuantV (quantLayer): giọt tròn viền sáng, khúc xạ ngược, chế độ Racing
 //
-// Ghi chú: không có ma trận camera của game nên nhiễu FBM theo toạ độ view-space (tương đối camera).
+// Ghi chú: không có ma trận camera/environment map của game. SSR chỉ phản chiếu vật thể còn nằm
+// trong color+depth hiện tại; tăng độ bền ở góc xiên nhưng không thể tạo phản chiếu ngoài màn hình.
 // Phần hạt nhựa chính lấy từ gradient độ sáng của texture đường nên bám theo mặt đường thật.
 
 #import <Foundation/Foundation.h>
@@ -26,14 +28,14 @@
 #define SSR_FAR_Z             1000.0f  // far plane của game (ước lượng)
 #define SSR_FOV_Y_DEG         55.0f    // FOV dọc (độ)
 #define SSR_ASSUME_REVERSED_Z 1        // 1 nếu game dùng reversed-Z và không clear depth
-#define SSR_MAX_STEPS         48u      // số bước ray march
-#define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
-#define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
-#define SSR_THICKNESS         0.075f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         1.9f     // độ mạnh phản chiếu (sơn xe dùng nguyên giá trị này; đường được giảm riêng trong shader)
+#define SSR_MAX_STEPS         64u      // số bước ray march
+#define SSR_MAX_DISTANCE      72.0f    // quãng đường ray tối đa (view-space)
+#define SSR_FADE_DISTANCE     42.0f    // bắt đầu mờ dần theo khoảng cách
+#define SSR_THICKNESS         0.095f    // độ dày giả định của vật thể
+#define SSR_INTENSITY         2.05f     // độ mạnh phản chiếu (sơn xe dùng nguyên giá trị này; đường được giảm riêng trong shader)
 #define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
-#define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
-#define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
+#define SSR_CAR_MIN_N        -0.35f    // N.y nhỏ nhất của bề mặt cong thân xe
+#define SSR_CAR_MAX_N         0.82f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
 
 // ---- chống gương: độ nhám + trần phản xạ ----
 #define SSR_SPARKLE           0.8f     // hạt lấp lánh trắng trên nhựa ướt (0 = tắt, 1.2 = nhiều). Giống ảnh mẫu: đường sần, nhiều đốm sáng
@@ -47,6 +49,12 @@
 #define SSR_PUDDLE_AMOUNT     0.42f   // tỉ lệ vũng nước trên mặt đường (0..1)
 #define SSR_WET_DARKEN        0.16f    // độ tối của nhựa đường ẩm
 #define SSR_WET_CONTRAST      0.06f    // tăng tương phản nhựa đường ẩm
+
+// ---- kiểu giọt mưa QuantV (giọt tròn, viền sáng, khúc xạ ngược như LensRain.png của QuantV) ----
+#define SSR_QUANTV_STYLE      1        // 1 = bật lớp giọt mưa kiểu QuantV chạy cùng SSR, 0 = giữ nguyên giọt cũ. ssr.ini: quantv=1
+#define SSR_QUANTV_AMOUNT     0.85f    // độ đậm lớp giọt QuantV (0..1). ssr.ini: quantv_amount=0.8
+#define SSR_QUANTV_RACING     0.0f     // 0 = Classic (giọt đứng/trượt chậm), 1 = Racing (giọt bị gió thổi bay lên + kéo vệt). ssr.ini: racing=0.6
+#define SSR_QUANTV_SIZE       1.0f     // nhân kích thước giọt QuantV (0.6 = nhỏ li ti, 1.5 = to). ssr.ini: quantv_size=1.2
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
@@ -63,7 +71,9 @@
 #define SSR_DRAIN_TIME        4.5f     // thời gian giọt chảy hết sau khi bắt đầu trượt
 #define SSR_DRAIN_HOLD        4.5f     // giữ giọt đứng yên 4.5 giây sau khi tạnh mưa
 #define SSR_SHARP             1.0f     // độ nét phản chiếu sau mưa (0 = như cũ/mờ, 1 = nét tối đa). ssr.ini: sharp=0.7
-#define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
+#define SSR_LIGHTNING         0        // bật chớp ngẫu nhiên khi bộ dò xác nhận mưa; ssr.ini flash=0 để tắt
+// AUTO là nhận dạng dấu hiệu mưa qua hình ảnh game (không đọc được API thời tiết nội bộ của game).
+// Có thể ép thủ công trong Documents/ssr.ini: rain=1, flash=1, density=2.0, drain=4.5
 // ======================================================================
 
 #pragma mark - Log
@@ -162,6 +172,10 @@ typedef struct {
     float    dropEdge;
     float    drain;
     float    sharp;
+    float    quantMix;
+    float    quantRacing;
+    float    quantSize;
+    float    _pad0;
 } SSRParams;
 
 // Stringify nguyên khối MSL (không dùng #directive bên trong thân macro).
@@ -206,6 +220,10 @@ static NSString *ssrShaderSource(void) {
         float dropEdge;
         float drain;
         float sharp;
+        float quantMix;
+        float quantRacing;
+        float quantSize;
+        float _pad0;
     };
 
     struct DropOut {
@@ -363,7 +381,7 @@ static NSString *ssrShaderSource(void) {
         float dzyD = fabs(Pd.z - P0.z);
         float dzyU = fabs(P0.z - Pu.z);
 
-        float edgeJ = 0.08f * L0 + 0.05f;
+        float edgeJ = 0.14f * L0 + 0.08f; // nới ngưỡng ở góc xiên để không loại quá nhiều thân xe
         if (min(dzxR, dzxL) > edgeJ || min(dzyD, dzyU) > edgeJ) return;
 
         float3 dx = (dzxR < dzxL) ? (Pr - P0) : (P0 - Pl);
@@ -400,14 +418,16 @@ static NSString *ssrShaderSource(void) {
         // ---- phân loại bề mặt: sơn xe cong (carMinN..carMaxN) / mặt đường phẳng (> carMaxN) ----
         float ny = N.y;
         float roadHigh = smoothstep(p.carMaxN - 0.05f, p.carMaxN + 0.05f, ny);
-        float paintMid = smoothstep(p.carMinN, p.carMinN + 0.08f, ny) * (1.0f - roadHigh);
+        float paintMid = (1.0f - smoothstep(p.carMaxN - 0.08f, p.carMaxN + 0.05f, ny)) *
+                         smoothstep(-0.55f, -0.18f, ny) * 0.90f +
+                         smoothstep(p.carMinN, p.carMinN + 0.08f, ny) * (1.0f - roadHigh);
         float lumB = luma(base.rgb);
         float mx = max(base.r, max(base.g, base.b));
         float mn = min(base.r, min(base.g, base.b));
         float satur = (mx - mn) / max(mx, 1e-3f);
         float roadness = (1.0f - smoothstep(0.20f, 0.40f, satur)) * (1.0f - smoothstep(0.45f, 0.75f, lumB));
         float roadW = roadHigh * roadness;
-        float paintW = paintMid + roadHigh * (1.0f - roadness) * 0.35f;
+        float paintW = saturate(paintMid + roadHigh * (1.0f - roadness) * 0.35f);
 
         // ---- cân màu sơn bạc/xám: hạn chế thân xe bị chìm và ám xanh trong cảnh giông ----
         // Chỉ tác động vùng bề mặt cong ít bão hòa, không nâng kính/đèn hay màu sơn rực.
@@ -538,7 +558,7 @@ static NSString *ssrShaderSource(void) {
         float strength = 0.0f;
         float roadCap = mix(p.roadMaxRefl, 0.60f, p.sharp);
         float puddleCap = mix(p.puddleMaxRefl, 0.88f, p.sharp);
-        float paintCap = mix(0.32f, 0.70f, p.sharp);   // tăng lượng phản chiếu trên clearcoat để màu môi trường hiện rõ hơn trên sơn xe
+        float paintCap = mix(0.42f, 0.78f, p.sharp);   // tăng lượng phản chiếu trên clearcoat để màu môi trường hiện rõ hơn trên sơn xe
         float maxStr = mix(mix(roadCap, puddleCap, puddle * roadW), paintCap, saturate(paintW));
         float fineN = fbm(wp * 2.3f + float2(11.7f, 4.3f), 3);
         float damp = mix(mix(0.30f, 0.80f, p.sharp), 1.0f, smoothstep(0.30f, 0.70f, 0.6f * lowN + 0.4f * fineN));   // loang lổ: chỗ ẩm nhiều / ít
@@ -714,6 +734,53 @@ static NSString *ssrShaderSource(void) {
         return o;
     }
 
+    // ------------------------------ giọt mưa kiểu QuantV ------------------------------
+    // Giọt tròn dày đặc, lõi trong, viền sáng (giống đĩa LensRain.png), khúc xạ đảo ngược như thấu kính nước.
+    // racing > 0: giọt bị gió thổi bay lên theo chiều dọc, kéo giãn thành vệt (kiểu Racing của QuantV).
+    DropOut quantLayer(float2 st, float t, float cols, float seed, float density, float sz, float racing) {
+        DropOut o;
+        o.off = float2(0.0f); o.mask = 0.0f; o.trail = 0.0f; o.spec = 0.0f; o.rim = 0.0f;
+
+        float2 sc = st * cols;
+        sc.y += racing * t * (1.6f + 0.9f * hash11(floor(sc.x) + seed * 7.3f));   // giọt bay lên, mỗi cột tốc độ khác nhau
+        sc.x += racing * 0.35f * sin(sc.y * 0.7f + t * 1.7f);                        // lắc ngang nhẹ theo gió
+        float2 id = floor(sc);
+        float2 l = fract(sc);
+        float3 r = hash32(id + float2(seed * 19.7f, seed * 4.3f));
+        if (r.x > density) return o;
+
+        // vòng đời: lớn dần -> giữ -> bay hơi/rơi mất
+        float life = fract(t * (0.05f + 0.07f * r.y) * (1.0f + 2.0f * racing) + r.z * 7.0f);
+        float grow = smoothstep(0.0f, 0.12f, life) * (1.0f - smoothstep(0.80f, 1.0f, life));
+        float rad = sz * (0.35f + 0.65f * r.y * r.y) * grow;
+        if (rad < 0.012f) return o;
+
+        float stretch = min(1.0f + racing * 2.6f * r.y, 0.46f / rad);   // vệt dài theo chiều bay, không vượt ô lưới
+        float2 pos = float2(0.5f) + (r.yz - 0.5f) * (1.0f - 2.0f * rad * float2(1.0f, stretch));   // giữ giọt nằm trọn trong ô => không bị cắt thành lưỡi liềm
+        float2 dv = (l - pos) * float2(1.0f, 1.0f / stretch);
+        float2 nn = dv / rad;
+        float nl = length(nn);
+        float m = 1.0f - smoothstep(0.86f, 1.0f, nl);
+        if (m <= 0.0f) return o;
+        if (nl > 1.0f) nn /= nl;
+        nl = min(nl, 1.0f);
+        float hz = sqrt(max(0.0f, 1.0f - nl * nl));
+        float3 N = normalize(float3(nn, hz));
+        float3 L = normalize(float3(-0.5f, -0.6f, 0.62f));
+
+        o.mask = m;
+        o.off  = -nn * (rad / cols) * 3.2f * m;                    // khúc xạ ngược (đảo ảnh), đủ mạnh để thấy ảnh đảo trong giọt
+        // điểm sáng chính + viền sáng mảnh ở mép giọt (đặc trưng LensRain)
+        float hl   = pow(saturate(dot(N, L)), 48.0f);
+        float ring = smoothstep(0.72f, 0.93f, nl) * (1.0f - smoothstep(0.96f, 1.0f, nl));
+        float lit  = 0.5f + 0.5f * dot(normalize(nn + 1e-4f), L.xy * -1.0f);
+        o.spec = saturate(hl + ring * (0.28f + 0.35f * lit)) * m;
+        o.rim  = smoothstep(0.55f, 0.95f, nl) * (1.0f - smoothstep(0.95f, 1.0f, nl)) * 0.5f * m;
+        // vệt nước phía sau giọt khi bay (racing)
+        o.trail = racing * (1.0f - smoothstep(0.0f, 1.0f, fabs(dv.x) / (rad * 0.8f))) * step(0.0f, dv.y) * 0.5f * (1.0f - smoothstep(0.0f, stretch * 1.2f, dv.y / rad));
+        return o;
+    }
+
     // ------------------------------ dò mưa của game (lưới 96x54, đọc lại ở CPU) ------------------------------
     kernel void ssr_probe(texture2d<float, access::sample> src [[texture(0)]],
                           device float *outE                   [[buffer(1)]],
@@ -818,18 +885,34 @@ static NSString *ssrShaderSource(void) {
 
         // Khớp video: giọt li ti dày đặc, giọt vừa thưa, giọt lớn trượt rất ít.
         float dd = p.dropDensity;
-        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.040f * dd);         // giọt lớn trượt
-        DropOut b = slideLayer(st, t, 22.0f, 2.0f, 0.080f * dd);         // giọt vừa trượt
-        DropOut c = staticLayer(st, t, 34.0f, 3.0f, 0.08f * dd, 0.19f);  // giọt vừa bám
-        DropOut d = staticLayer(st, t, 60.0f, 4.0f, 0.13f * dd, 0.22f);  // giọt nhỏ
-        DropOut e = staticLayer(st, t, 110.0f, 5.0f, 0.16f * dd, 0.20f); // giọt li ti
+        float qm = saturate(p.quantMix);
+        float ddc = dd * (1.0f - 0.55f * qm);                            // có lớp QuantV thì giảm giọt cũ để khỏi quá dày
+        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.040f * ddc);        // giọt lớn trượt
+        DropOut b = slideLayer(st, t, 22.0f, 2.0f, 0.080f * ddc);        // giọt vừa trượt
+        DropOut c = staticLayer(st, t, 34.0f, 3.0f, 0.08f * ddc, 0.19f); // giọt vừa bám
+        DropOut d = staticLayer(st, t, 60.0f, 4.0f, 0.13f * ddc, 0.22f); // giọt nhỏ
+        DropOut e = staticLayer(st, t, 110.0f, 5.0f, 0.16f * ddc, 0.20f);// giọt li ti
+        // lớp giọt kiểu QuantV: 3 cỡ (to / vừa / li ti), cộng dồn vào cùng bộ khúc xạ
+        DropOut qa = DropOut{float2(0.0f), 0.0f, 0.0f, 0.0f, 0.0f};
+        DropOut qb = qa;
+        DropOut qc = qa;
+        if (qm > 0.01f) {
+            float qs = max(0.3f, p.quantSize);
+            qa = quantLayer(st, t,  14.0f, 6.0f, 0.34f * dd * qm, 0.30f * qs, p.quantRacing);
+            qb = quantLayer(st, t,  30.0f, 7.0f, 0.46f * dd * qm, 0.26f * qs, p.quantRacing);
+            qc = quantLayer(st, t,  64.0f, 8.0f, 0.55f * dd * qm, 0.22f * qs, p.quantRacing * 0.6f);
+        }
 
-        float2 off = a.off + b.off + c.off + d.off + e.off;
+        float2 off = a.off + b.off + c.off + d.off + e.off + qa.off + qb.off + qc.off;
         float m = max(max(max(a.mask, b.mask), max(c.mask, d.mask)), e.mask);
+        m = max(m, max(qa.mask, max(qb.mask, qc.mask)));
         float trail = max(a.trail, b.trail);
+        trail = max(trail, max(qa.trail, max(qb.trail, qc.trail)));
         trail = max(trail, drn * 0.6f * m);   // vệt nước khi chảy
         float spec = max(max(max(a.spec, b.spec), max(c.spec, d.spec)), e.spec);
+        spec = max(spec, max(qa.spec, max(qb.spec, qc.spec)));
         float rim = max(max(max(a.rim, b.rim), max(c.rim, d.rim)), e.rim);
+        rim = max(rim, max(qa.rim, max(qb.rim, qc.rim)));
 
         float2 offS = float2(off.x / asp, off.y) * vis;
         float2 suv = uv + offS;
@@ -1074,8 +1157,12 @@ static float gDrainTime = SSR_DRAIN_TIME;
 static float gSharp = SSR_SHARP;               // 0..1: độ nét phản chiếu hiện tại (làm mượt)
 static float gSharpMax = SSR_SHARP;
 static float gDestreak = SSR_DESTREAK;
+static float gQuantAmt = SSR_QUANTV_AMOUNT;
+static float gQuantRacing = SSR_QUANTV_RACING;
+static float gQuantSize = SSR_QUANTV_SIZE;
+static BOOL  gQuantOn = SSR_QUANTV_STYLE;
 static NSDate *gIniDate;
-static BOOL  gFlashOn = NO; // tắt chớp nhân tạo, kể cả khi ini cũ còn flash=1
+static BOOL  gFlashOn = NO; // flash désactivé par défaut
 static double gNextFlash = 0.0;
 static double gFlashStart = -100.0;
 
@@ -1114,11 +1201,18 @@ static void ssrReloadConfig(void) {
             gDrainTime = MAX(1.0f, MIN(15.0f, [[l substringFromIndex:6] floatValue]));
         } else if ([l hasPrefix:@"sharp="]) {
             gSharpMax = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:6] floatValue]));
+        } else if ([l hasPrefix:@"quantv="]) {
+            gQuantOn = ([[l substringFromIndex:7] floatValue] > 0.5f);
+        } else if ([l hasPrefix:@"quantv_amount="]) {
+            gQuantAmt = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:14] floatValue]));
+        } else if ([l hasPrefix:@"quantv_size="]) {
+            gQuantSize = MAX(0.3f, MIN(2.0f, [[l substringFromIndex:12] floatValue]));
+        } else if ([l hasPrefix:@"racing="]) {
+            gQuantRacing = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:7] floatValue]));
         } else if ([l hasPrefix:@"drops="]) {
             gDropsUser = ([[l substringFromIndex:6] floatValue] > 0.5f);
         } else if ([l hasPrefix:@"flash="]) {
-            // Flash nhân tạo đã bị tắt cố định; bỏ qua cấu hình cũ flash=1.
-            gFlashOn = NO;
+            gFlashOn = NO; // bỏ qua flash=1 trong ssr.ini: tắt chớp hoàn toàn
         }
     }
 }
@@ -1180,17 +1274,17 @@ static void ssrProbeConsume(uint32_t idx) {
         dryBaseE += (eE - dryBaseE) * 0.008f;
         dryBaseE = MIN(0.012f, MAX(0.0035f, dryBaseE));
     }
-    float enterE = MAX(gThrE, dryBaseE + 0.0028f);
-    float holdE  = MAX(0.0060f, dryBaseE + 0.0007f);
+    float enterE = MAX(gThrE * 0.88f, dryBaseE + 0.0018f);
+    float holdE  = MAX(0.0070f, dryBaseE + 0.0012f);
 
-    // Bật cần đồng thời có nhiều vệt mảnh và chuyển động để hạn chế nhầm mây/cảnh.
-    // Khi đã bật, chỉ cần năng lượng vệt còn đủ: mưa nhẹ hoặc camera đứng yên không bị tắt sớm.
-    BOOL enter = (eE > enterE && eT > MAX(0.050f, gThrT * 0.28f)) && canEnable;
-    BOOL hold  = (eE > holdE);
+    // Bật: cần cả dấu hiệu vệt sáng và biến đổi theo thời gian; ngưỡng có thích nghi theo nền khô.
+    // Giữ: ngưỡng thấp hơn để mưa nhẹ/đứng camera không làm hiệu ứng tắt bật liên tục.
+    BOOL enter = (eE > enterE && eT > MAX(0.040f, gThrT * 0.24f)) && canEnable;
+    BOOL hold  = (eE > holdE && eT > 0.045f);
     BOOL score = gAutoRaining ? hold : enter;
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
-    if (!gAutoRaining && score && (now - since) > 1.6) gAutoRaining = YES;
-    else if (gAutoRaining && !score && (now - lastTrue) > 1.8) gAutoRaining = NO;   // mất dấu hiệu mưa ổn định; sau đó giữ 4.5s rồi mới chảy
+    if (!gAutoRaining && score && (now - since) > 1.4) gAutoRaining = YES;
+    else if (gAutoRaining && !score && (now - lastTrue) > 1.2) gAutoRaining = NO;   // xác nhận tạnh nhanh hơn khi chuyển sang nhiều mây; giữ 4.5s rồi mới chảy
     if (now - lastLog > 2.0) {
         lastLog = now;
         SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f base=%.4f enterE=%.4f holdE=%.4f chờ=%d chặn=%d => %@", eE, eT, Lm, dryBaseE, enterE, holdE,
@@ -1265,14 +1359,14 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     gFrame++;
     if ((gFrame % 120) == 1) ssrReloadConfig();
 
-    // mưa hiệu dụng: theo chế độ, chuyển mượt (vào 1 giây, ra 2.5 giây)
+    // mưa hiệu dụng: theo bộ dò hình ảnh; giữ giọt 4.5s sau khi tạnh rồi mới chảy trong 4.5s.
     {
         static double lastT = 0.0;
         double nowT = CACurrentMediaTime();
         float dt = lastT > 0.0 ? (float)fmin(0.2, nowT - lastT) : 0.016f;
         lastT = nowT;
         BOOL wantRain = (gRainMode == 1) ? YES : (gRainMode == 2) ? NO
-                      : ((gPSOProbe != nil) && gAutoRaining); // AUTO dùng tín hiệu mưa trên khung hình; Timecycle XML không chứa weather ID hiện hành
+                      : ((gPSOProbe != nil) && gAutoRaining); // AUTO: chỉ bật khi bộ dò đã xác nhận mưa; probe lỗi thì mặc định KHÔ
         static float dryHoldRemaining = 0.0f;
         if (wantRain) {
             dryHoldRemaining = SSR_DRAIN_HOLD;
@@ -1432,6 +1526,9 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.dropEdge      = gDropEdge;
     prm.drain         = gDrain;
     prm.sharp         = gSharp;
+    prm.quantMix      = gQuantOn ? gQuantAmt : 0.0f;
+    prm.quantRacing   = gQuantRacing;
+    prm.quantSize     = gQuantSize;
     prm.maxLod        = (float)MIN((NSUInteger)7, gScratch.mipmapLevelCount - 1);
 
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];

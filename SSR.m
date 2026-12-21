@@ -1,27 +1,47 @@
-// SSR.m — Screen Space Reflections cho game Metal trên iOS (ARM64)
+// SSR.m — Screen Space Reflections + Wet Asphalt + Lens Raindrops cho game Metal trên iOS (ARM64)
 // Build bằng ARC: -fobjc-arc
+//
+// Pipeline mỗi frame (chèn ở -[MTLCommandBuffer commit]):
+//   1) blit copy drawable -> gScratch
+//   2) kernel "ssr"       : nhựa đường ướt + puddle mask + micro-bump + SSR  (gScratch -> gScratch2)
+//   3) kernel "ssr_drops" : giọt mưa trượt/bám trên ống kính, khúc xạ UV     (gScratch2 -> drawable)
+//
+// Ghi chú: không có ma trận camera của game nên nhiễu FBM theo toạ độ view-space (tương đối camera).
+// Phần hạt nhựa chính lấy từ gradient độ sáng của texture đường nên bám theo mặt đường thật.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 #include <stdarg.h>
 #include <math.h>
+#include <unistd.h>
 
 // ======================= CẤU HÌNH (chỉnh ở đây) =======================
 #define SSR_NEAR_Z            0.1f     // near plane của game (ước lượng)
 #define SSR_FAR_Z             1000.0f  // far plane của game (ước lượng)
-#define SSR_FOV_Y_DEG         60.0f    // FOV dọc (độ)
+#define SSR_FOV_Y_DEG         55.0f    // FOV dọc (độ)
 #define SSR_ASSUME_REVERSED_Z 0        // 1 nếu game dùng reversed-Z và không clear depth
 #define SSR_MAX_STEPS         24u      // số bước ray march
-#define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (đơn vị view-space)
+#define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
-#define SSR_THICKNESS         0.30f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         2.2f     // độ mạnh phản chiếu (mặt đường ướt)
+#define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
+#define SSR_INTENSITY         2.2f     // độ mạnh phản chiếu
 #define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
-#define SSR_MIN_UP_NORMAL     0.55f    // chỉ áp dụng cho bề mặt hướng lên (sàn/đường)
+#define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
+#define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
+
+#define SSR_ROAD_ROUGH        0.55f    // độ nhám hạt nhựa đường (0..1+)
+#define SSR_PUDDLE_AMOUNT     0.45f    // tỉ lệ vũng nước trên mặt đường (0..1)
+#define SSR_WET_DARKEN        0.28f    // độ tối của nhựa đường ẩm
+#define SSR_WET_CONTRAST      0.25f    // tăng tương phản nhựa đường ẩm
+
+#define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính
+#define SSR_RAIN_AMOUNT       1.0f     // 0..1 lượng mưa trên kính
+#define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 // ======================================================================
 
 #pragma mark - Log
@@ -83,6 +103,7 @@ static void SSRLog(NSString *fmt, ...) {
 
 #pragma mark - Shader (Metal Shading Language, nhúng trực tiếp)
 
+// Layout phải khớp 100% với struct SSRParams trong shader bên dưới.
 typedef struct {
     float    nearZ;
     float    farZ;
@@ -95,188 +116,524 @@ typedef struct {
     float    thickness;
     float    intensity;
     float    f0;
-    float    minUpNormal;
+    float    carMinN;
     uint32_t frameIndex;
     uint32_t pad0;
+    float    time;
+    float    rain;
+    float    roadRough;
+    float    puddleAmount;
+    float    wetDark;
+    float    wetContrast;
+    float    carMaxN;
+    float    dropStrength;
+    float    pad1;
+    float    pad2;
 } SSRParams;
 
+// Stringify nguyên khối MSL (không dùng #directive bên trong thân macro).
+#define SSR_MSL(...) @#__VA_ARGS__
+
 static NSString *ssrShaderSource(void) {
-    return @
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "\n"
-    "struct SSRParams {\n"
-    "    float nearZ;\n"
-    "    float farZ;\n"
-    "    float tanHalfFovY;\n"
-    "    float aspect;\n"
-    "    uint  reversedZ;\n"
-    "    uint  maxSteps;\n"
-    "    float maxDistance;\n"
-    "    float fadeDistance;\n"
-    "    float thickness;\n"
-    "    float intensity;\n"
-    "    float f0;\n"
-    "    float minUpNormal;\n"
-    "    uint  frameIndex;\n"
-    "    uint  pad0;\n"
-    "};\n"
-    "\n"
-    "constant float2 kTaps[8] = {\n"
-    "    float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f),\n"
-    "    float2(0.7071f, 0.7071f), float2(-0.7071f, 0.7071f), float2(0.7071f, -0.7071f), float2(-0.7071f, -0.7071f)\n"
-    "};\n"
-    "\n"
-    "float linDepth(float z, constant SSRParams &p) {\n"
-    "    float zz = (p.reversedZ != 0u) ? (1.0f - z) : z;\n"
-    "    return (p.nearZ * p.farZ) / max(p.farZ - zz * (p.farZ - p.nearZ), 1e-5f);\n"
-    "}\n"
-    "\n"
-    "bool isSky(float z, constant SSRParams &p) {\n"
-    "    return (p.reversedZ != 0u) ? (z <= 1e-6f) : (z >= 0.999999f);\n"
-    "}\n"
-    "\n"
-    "float fetchDepth(depth2d<float, access::read> d, float2 uv) {\n"
-    "    float2 sz = float2(float(d.get_width()), float(d.get_height()));\n"
-    "    float2 c = clamp(uv * sz, float2(0.0f), sz - float2(1.0f));\n"
-    "    return d.read(uint2(c));\n"
-    "}\n"
-    "\n"
-    "float3 viewPos(float2 uv, float L, constant SSRParams &p) {\n"
-    "    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);\n"
-    "    float tx = p.tanHalfFovY * p.aspect;\n"
-    "    return float3(ndc.x * tx * L, ndc.y * p.tanHalfFovY * L, -L);\n"
-    "}\n"
-    "\n"
-    "float3 posAt(depth2d<float, access::read> d, float2 uv, constant SSRParams &p) {\n"
-    "    float2 u = clamp(uv, float2(0.0f), float2(1.0f));\n"
-    "    return viewPos(u, linDepth(fetchDepth(d, u), p), p);\n"
-    "}\n"
-    "\n"
-    "float rayDiff(float3 O, float3 R, float t, depth2d<float, access::read> d,\n"
-    "              constant SSRParams &p, thread float2 &uvOut, thread bool &valid) {\n"
-    "    float3 Q = O + R * t;\n"
-    "    float L = -Q.z;\n"
-    "    valid = false;\n"
-    "    uvOut = float2(0.0f);\n"
-    "    if (L < p.nearZ) return -1.0f;\n"
-    "    float tx = p.tanHalfFovY * p.aspect;\n"
-    "    float2 ndc = float2(Q.x / (L * tx), Q.y / (L * p.tanHalfFovY));\n"
-    "    uvOut = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);\n"
-    "    if (uvOut.x < 0.0f || uvOut.y < 0.0f || uvOut.x >= 1.0f || uvOut.y >= 1.0f) return -1.0f;\n"
-    "    valid = true;\n"
-    "    return L - linDepth(fetchDepth(d, uvOut), p);\n"
-    "}\n"
-    "\n"
-    "kernel void ssr(texture2d<float, access::read>  src   [[texture(0)]],\n"
-    "                depth2d<float, access::read>    depth [[texture(1)]],\n"
-    "                texture2d<float, access::write> dst   [[texture(2)]],\n"
-    "                constant SSRParams &p                 [[buffer(0)]],\n"
-    "                uint2 gid                             [[thread_position_in_grid]])\n"
-    "{\n"
-    "    uint W = src.get_width();\n"
-    "    uint H = src.get_height();\n"
-    "    if (gid.x >= W || gid.y >= H) return;\n"
-    "    float2 size = float2(float(W), float(H));\n"
-    "    float2 uv = (float2(gid) + 0.5f) / size;\n"
-    "\n"
-    "    float z0 = fetchDepth(depth, uv);\n"
-    "    if (isSky(z0, p)) return;\n"
-    "    float2 dt = 1.0f / float2(float(depth.get_width()), float(depth.get_height()));\n"
-    "    float L0 = linDepth(z0, p);\n"
-    "    float3 P0 = viewPos(uv, L0, p);\n"
-    "    float3 Pr = posAt(depth, uv + float2(dt.x, 0.0f), p);\n"
-    "    float3 Pl = posAt(depth, uv - float2(dt.x, 0.0f), p);\n"
-    "    float3 Pd = posAt(depth, uv + float2(0.0f, dt.y), p);\n"
-    "    float3 Pu = posAt(depth, uv - float2(0.0f, dt.y), p);\n"
-    "    float lim = -0.9f * p.farZ;\n"
-    "    if (Pr.z < lim || Pl.z < lim || Pd.z < lim || Pu.z < lim) return;\n"
-    "\n"
-    "    float3 dx = (fabs(Pr.z - P0.z) < fabs(P0.z - Pl.z)) ? (Pr - P0) : (P0 - Pl);\n"
-    "    float3 dy = (fabs(Pd.z - P0.z) < fabs(P0.z - Pu.z)) ? (Pd - P0) : (P0 - Pu);\n"
-    "    float3 nraw = cross(dy, dx);\n"
-    "    float nlen = length(nraw);\n"
-    "    if (nlen < 1e-8f) return;\n"
-    "    float3 N = nraw / nlen;\n"
-    "    float3 V = normalize(P0);\n"
-    "    if (dot(N, -V) < 0.0f) N = -N;\n"
-    "    if (N.y < p.minUpNormal) return;\n"
-    "\n"
-    "    float3 R = reflect(V, N);\n"
-    "    if (R.z > -0.02f) return;\n"
-    "    float dirFade = smoothstep(0.02f, 0.25f, -R.z);\n"
-    "    float surfFade = 1.0f - smoothstep(p.maxDistance, p.maxDistance * 2.5f, L0);\n"
-    "    float cosT = saturate(dot(N, -V));\n"
-    "    float F = p.f0 + (1.0f - p.f0) * pow(1.0f - cosT, 5.0f);\n"
-    "    if (F * p.intensity * dirFade * surfFade < 0.002f) return;\n"
-    "\n"
-    "    float jitter = fract(52.9829189f * fract(dot(float2(gid) + float(p.frameIndex % 64u) * 5.588238f,\n"
-    "                                                 float2(0.06711056f, 0.00583715f))));\n"
-    "    float3 O = P0 + N * (0.01f * L0 + 0.02f);\n"
-    "    float stepLen = max(0.1f, L0 * 0.02f) * (0.6f + 0.8f * jitter);\n"
-    "    float t = 0.0f;\n"
-    "    float prevT = 0.0f;\n"
-    "    bool hit = false;\n"
-    "    float2 hitUV = float2(0.0f);\n"
-    "    float hitT = 0.0f;\n"
-    "\n"
-    "    for (uint i = 0u; i < p.maxSteps; ++i) {\n"
-    "        prevT = t;\n"
-    "        t += stepLen;\n"
-    "        stepLen *= 1.12f;\n"
-    "        if (t > p.maxDistance) break;\n"
-    "        float2 uvQ;\n"
-    "        bool ok;\n"
-    "        float diff = rayDiff(O, R, t, depth, p, uvQ, ok);\n"
-    "        if (!ok) break;\n"
-    "        float thick = p.thickness + stepLen * 0.75f;\n"
-    "        if (diff > 0.0f && diff < thick) {\n"
-    "            float lo = prevT;\n"
-    "            float hi = t;\n"
-    "            for (int j = 0; j < 5; ++j) {\n"
-    "                float mid = 0.5f * (lo + hi);\n"
-    "                float2 uvM;\n"
-    "                bool okM;\n"
-    "                float dm = rayDiff(O, R, mid, depth, p, uvM, okM);\n"
-    "                if (okM && dm > 0.0f) hi = mid; else lo = mid;\n"
-    "            }\n"
-    "            float2 uvH;\n"
-    "            bool okH;\n"
-    "            rayDiff(O, R, hi, depth, p, uvH, okH);\n"
-    "            if (okH) { hit = true; hitUV = uvH; hitT = hi; }\n"
-    "            break;\n"
-    "        }\n"
-    "    }\n"
-    "    if (!hit) return;\n"
-    "\n"
-    "    float2 e = min(hitUV, float2(1.0f) - hitUV);\n"
-    "    float edgeFade = smoothstep(0.0f, 0.10f, min(e.x, e.y));\n"
-    "    float distFade = 1.0f - smoothstep(p.fadeDistance, p.maxDistance, hitT);\n"
-    "    float strength = saturate(F * p.intensity) * edgeFade * distFade * dirFade * surfFade;\n"
-    "    if (strength <= 0.002f) return;\n"
-    "\n"
-    "    float2 hp = hitUV * size;\n"
-    "    float rad = clamp(hitT * 0.12f, 0.0f, 6.0f);\n"
-    "    float2 maxC = size - float2(1.0f);\n"
-    "    float3 acc = src.read(uint2(clamp(hp, float2(0.0f), maxC))).rgb;\n"
-    "    float wsum = 1.0f;\n"
-    "    for (int k = 0; k < 8; ++k) {\n"
-    "        float2 q = clamp(hp + kTaps[k] * rad, float2(0.0f), maxC);\n"
-    "        acc += src.read(uint2(q)).rgb;\n"
-    "        wsum += 1.0f;\n"
-    "    }\n"
-    "    float3 refl = acc / wsum;\n"
-    "\n"
-    "    float4 base = src.read(gid);\n"
-    "    dst.write(float4(mix(base.rgb, refl, strength), base.a), gid);\n"
-    "}\n";
+    return @"#include <metal_stdlib>\nusing namespace metal;\n"
+    SSR_MSL(
+    struct SSRParams {
+        float nearZ;
+        float farZ;
+        float tanHalfFovY;
+        float aspect;
+        uint  reversedZ;
+        uint  maxSteps;
+        float maxDistance;
+        float fadeDistance;
+        float thickness;
+        float intensity;
+        float f0;
+        float carMinN;
+        uint  frameIndex;
+        uint  pad0;
+        float time;
+        float rain;
+        float roadRough;
+        float puddleAmount;
+        float wetDark;
+        float wetContrast;
+        float carMaxN;
+        float dropStrength;
+        float pad1;
+        float pad2;
+    };
+
+    struct DropOut {
+        float2 off;
+        float  mask;
+        float  trail;
+        float  spec;
+        float  rim;
+    };
+
+    constant float2 kTaps[8] = {
+        float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+        float2(0.7071f, 0.7071f), float2(-0.7071f, 0.7071f), float2(0.7071f, -0.7071f), float2(-0.7071f, -0.7071f)
+    };
+
+    // ------------------------------ noise ------------------------------
+    float luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+
+    float hash11(float x) {
+        x = fract(x * 0.1031f);
+        x *= x + 33.33f;
+        x *= x + x;
+        return fract(x);
+    }
+
+    float hash21(float2 p) {
+        p = fract(p * float2(123.34f, 456.21f));
+        p += dot(p, p + float2(45.32f));
+        return fract(p.x * p.y);
+    }
+
+    float3 hash32(float2 p) {
+        float3 q = fract(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+        q += dot(q, q.yxz + float3(33.33f));
+        return fract((q.xxy + q.yzz) * q.zyx);
+    }
+
+    float vnoise(float2 p) {
+        float2 i = floor(p);
+        float2 f = fract(p);
+        f = f * f * (3.0f - 2.0f * f);
+        float a = hash21(i);
+        float b = hash21(i + float2(1.0f, 0.0f));
+        float c = hash21(i + float2(0.0f, 1.0f));
+        float d = hash21(i + float2(1.0f, 1.0f));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+
+    float fbm(float2 p, int oct) {
+        float s = 0.0f;
+        float a = 0.5f;
+        for (int i = 0; i < oct; ++i) {
+            s += a * vnoise(p);
+            p = p * 2.03f + float2(17.1f, 9.2f);
+            a *= 0.5f;
+        }
+        return s;
+    }
+
+    // ------------------------------ depth / view-space ------------------------------
+    float linDepth(float z, constant SSRParams &p) {
+        float zz = (p.reversedZ != 0u) ? (1.0f - z) : z;
+        return (p.nearZ * p.farZ) / max(p.farZ - zz * (p.farZ - p.nearZ), 1e-5f);
+    }
+
+    bool isSky(float z, constant SSRParams &p) {
+        return (p.reversedZ != 0u) ? (z <= 1e-6f) : (z >= 0.999999f);
+    }
+
+    float fetchDepth(depth2d<float, access::read> d, float2 uv) {
+        float2 sz = float2(float(d.get_width()), float(d.get_height()));
+        float2 c = clamp(uv * sz, float2(0.0f), sz - float2(1.0f));
+        return d.read(uint2(c));
+    }
+
+    float3 viewPos(float2 uv, float L, constant SSRParams &p) {
+        float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+        float tx = p.tanHalfFovY * p.aspect;
+        return float3(ndc.x * tx * L, ndc.y * p.tanHalfFovY * L, -L);
+    }
+
+    float3 posAt(depth2d<float, access::read> d, float2 uv, constant SSRParams &p) {
+        float2 u = clamp(uv, float2(0.0f), float2(1.0f));
+        return viewPos(u, linDepth(fetchDepth(d, u), p), p);
+    }
+
+    float rayDiff(float3 O, float3 R, float t, depth2d<float, access::read> d,
+                  constant SSRParams &p, thread float2 &uvOut, thread bool &valid) {
+        float3 Q = O + R * t;
+        float L = -Q.z;
+        valid = false;
+        uvOut = float2(0.0f);
+        if (L < p.nearZ) return -1.0f;
+        float tx = p.tanHalfFovY * p.aspect;
+        float2 ndc = float2(Q.x / (L * tx), Q.y / (L * p.tanHalfFovY));
+        uvOut = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+        if (uvOut.x < 0.0f || uvOut.y < 0.0f || uvOut.x >= 1.0f || uvOut.y >= 1.0f) return -1.0f;
+        valid = true;
+        return L - linDepth(fetchDepth(d, uvOut), p);
+    }
+
+    // ------------------------------ PASS 1: wet asphalt + SSR ------------------------------
+    kernel void ssr(texture2d<float, access::read>  src   [[texture(0)]],
+                    depth2d<float, access::read>    depth [[texture(1)]],
+                    texture2d<float, access::write> dst   [[texture(2)]],
+                    constant SSRParams &p                 [[buffer(0)]],
+                    uint2 gid                             [[thread_position_in_grid]])
+    {
+        uint W = src.get_width();
+        uint H = src.get_height();
+        if (gid.x >= W || gid.y >= H) return;
+        float2 size = float2(float(W), float(H));
+        float2 uv = (float2(gid) + 0.5f) / size;
+
+        float4 base = src.read(gid);
+        dst.write(base, gid);
+
+        float z0 = fetchDepth(depth, uv);
+        if (isSky(z0, p)) return;
+        float2 dt = 1.0f / float2(float(depth.get_width()), float(depth.get_height()));
+        float L0 = linDepth(z0, p);
+        float3 P0 = viewPos(uv, L0, p);
+        float3 Pr = posAt(depth, uv + float2(dt.x, 0.0f), p);
+        float3 Pl = posAt(depth, uv - float2(dt.x, 0.0f), p);
+        float3 Pd = posAt(depth, uv + float2(0.0f, dt.y), p);
+        float3 Pu = posAt(depth, uv - float2(0.0f, dt.y), p);
+        float lim = -0.9f * p.farZ;
+        if (Pr.z < lim || Pl.z < lim || Pd.z < lim || Pu.z < lim) return;
+
+        float3 dx = (fabs(Pr.z - P0.z) < fabs(P0.z - Pl.z)) ? (Pr - P0) : (P0 - Pl);
+        float3 dy = (fabs(Pd.z - P0.z) < fabs(P0.z - Pu.z)) ? (Pd - P0) : (P0 - Pu);
+        float3 nraw = cross(dy, dx);
+        float nlen = length(nraw);
+        if (nlen < 1e-8f) return;
+        float3 N = nraw / nlen;
+        float3 V = normalize(P0);
+        if (dot(N, -V) < 0.0f) N = -N;
+
+        // ---- phân loại bề mặt: sơn xe cong (carMinN..carMaxN) / mặt đường phẳng (> carMaxN) ----
+        float ny = N.y;
+        float roadHigh = smoothstep(p.carMaxN - 0.05f, p.carMaxN + 0.05f, ny);
+        float paintMid = smoothstep(p.carMinN, p.carMinN + 0.08f, ny) * (1.0f - roadHigh);
+        float lumB = luma(base.rgb);
+        float mx = max(base.r, max(base.g, base.b));
+        float mn = min(base.r, min(base.g, base.b));
+        float satur = (mx - mn) / max(mx, 1e-3f);
+        float roadness = (1.0f - smoothstep(0.20f, 0.40f, satur)) * (1.0f - smoothstep(0.45f, 0.75f, lumB));
+        float roadW = roadHigh * roadness;
+        float paintW = paintMid + roadHigh * (1.0f - roadness) * 0.35f;
+        if (roadW + paintW < 0.01f) return;
+
+        // ---- puddle mask: độ tối luminance + FBM ----
+        float2 wp = float2(P0.x, P0.z);
+        float darkness = 1.0f - smoothstep(0.06f, 0.35f, lumB);
+        float lowN = fbm(wp * 0.40f + float2(3.1f, 7.7f), 4);
+        float mval = 0.55f * darkness + 0.75f * lowN;
+        float thr = mix(1.05f, 0.45f, saturate(p.puddleAmount));
+        float puddle = smoothstep(thr - 0.07f, thr + 0.07f, mval);
+
+        // ---- nhựa đường ẩm: tối hơn + tương phản hơn ----
+        float wetK = roadW * mix(1.0f, 1.25f, puddle);
+        float3 c = base.rgb * (1.0f - p.wetDark * wetK);
+        c = max((c - float3(0.20f)) * (1.0f + p.wetContrast * wetK) + float3(0.20f), float3(0.0f));
+        float3 wetBase = c;
+        if (roadW > 0.01f) dst.write(float4(wetBase, base.a), gid);
+
+        // ---- micro-bump: chỉ trên mặt đường phẳng, vũng nước gần như gương ----
+        float rough = roadW * (1.0f - puddle);
+        float distFadeN = 1.0f - smoothstep(18.0f, 70.0f, L0);
+        float3 Nr = N;
+        if (roadW > 0.01f) {
+            uint xl = (gid.x > 0u) ? gid.x - 1u : 0u;
+            uint xr = min(gid.x + 1u, W - 1u);
+            uint yu = (gid.y > 0u) ? gid.y - 1u : 0u;
+            uint yd = min(gid.y + 1u, H - 1u);
+            float gx = luma(src.read(uint2(xr, gid.y)).rgb) - luma(src.read(uint2(xl, gid.y)).rgb);
+            float gy = luma(src.read(uint2(gid.x, yd)).rgb) - luma(src.read(uint2(gid.x, yu)).rgb);
+            float2 gradTex = float2(gx, gy);
+
+            float2 fp = wp * 14.0f;
+            float eps = 0.05f;
+            float h0 = fbm(fp, 4);
+            float2 gradN = float2(fbm(fp + float2(eps, 0.0f), 4) - h0,
+                                  fbm(fp + float2(0.0f, eps), 4) - h0) / eps;
+            float2 g = gradTex * 3.0f + gradN * 0.35f;
+            float amp = p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW;
+
+            float3 upv = (fabs(N.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+            float3 T = normalize(cross(upv, N));
+            float3 B = cross(N, T);
+            Nr = normalize(N + (T * g.x + B * g.y) * amp);
+        }
+
+        float3 R = reflect(V, Nr);
+        if (R.z > -0.02f) return;
+        float dirFade = smoothstep(0.02f, 0.25f, -R.z);
+        float surfFade = 1.0f - smoothstep(p.maxDistance, p.maxDistance * 2.5f, L0);
+        float cosT = saturate(dot(Nr, -V));
+        float F = p.f0 + (1.0f - p.f0) * pow(1.0f - cosT, 5.0f);
+        F += paintW * 0.08f;                                   // clearcoat sơn xe
+        float surfW = roadW * mix(1.0f, 1.5f, puddle) + paintW * 0.9f;
+        if (F * p.intensity * surfW * dirFade * surfFade < 0.002f) return;
+
+        float jitter = fract(52.9829189f * fract(dot(float2(gid) + float(p.frameIndex % 64u) * 5.588238f,
+                                                     float2(0.06711056f, 0.00583715f))));
+        float3 O = P0 + N * (0.01f * L0 + 0.02f);
+        float stepLen = max(0.1f, L0 * 0.02f) * (0.6f + 0.8f * jitter);
+        float t = 0.0f;
+        float prevT = 0.0f;
+        bool hit = false;
+        float2 hitUV = float2(0.0f);
+        float hitT = 0.0f;
+
+        for (uint i = 0u; i < p.maxSteps; ++i) {
+            prevT = t;
+            t += stepLen;
+            stepLen *= 1.12f;
+            if (t > p.maxDistance) break;
+            float2 uvQ;
+            bool ok;
+            float diff = rayDiff(O, R, t, depth, p, uvQ, ok);
+            if (!ok) break;
+            float thick = p.thickness + stepLen * 0.75f;
+            if (diff > 0.0f && diff < thick) {
+                float lo = prevT;
+                float hi = t;
+                for (int j = 0; j < 5; ++j) {
+                    float mid = 0.5f * (lo + hi);
+                    float2 uvM;
+                    bool okM;
+                    float dm = rayDiff(O, R, mid, depth, p, uvM, okM);
+                    if (okM && dm > 0.0f) hi = mid; else lo = mid;
+                }
+                float2 uvH;
+                bool okH;
+                rayDiff(O, R, hi, depth, p, uvH, okH);
+                if (okH) { hit = true; hitUV = uvH; hitT = hi; }
+                break;
+            }
+        }
+
+        float3 refl = float3(0.0f);
+        float strength = 0.0f;
+        float baseStr = saturate(F * p.intensity * surfW) * dirFade * surfFade;
+
+        if (hit) {
+            float2 e2 = min(hitUV, float2(1.0f) - hitUV);
+            float edgeFade = smoothstep(0.0f, 0.10f, min(e2.x, e2.y));
+            float distFade = 1.0f - smoothstep(p.fadeDistance, p.maxDistance, hitT);
+            strength = baseStr * edgeFade * distFade;
+            if (strength <= 0.002f) return;
+
+            float2 hp = hitUV * size;
+            float rad = clamp(hitT * 0.12f, 0.0f, 6.0f);
+            rad *= mix(0.9f, 0.2f, puddle * roadW);            // vũng nước: nét như gương
+            rad *= mix(1.0f, 0.3f, saturate(paintW));          // sơn xe: bóng mượt
+            float2 maxC = size - float2(1.0f);
+            float3 acc = src.read(uint2(clamp(hp, float2(0.0f), maxC))).rgb;
+            float wsum = 1.0f;
+            for (int k = 0; k < 8; ++k) {
+                float2 q = clamp(hp + kTaps[k] * rad, float2(0.0f), maxC);
+                acc += src.read(uint2(q)).rgb;
+                wsum += 1.0f;
+            }
+            refl = acc / wsum;
+        } else {
+            // tia thoát lên trời: vũng nước phản chiếu màu bầu trời
+            float skyAmt = puddle * roadW;
+            if (skyAmt < 0.05f || R.y < 0.12f) return;
+            float skyY = 0.06f * size.y;
+            float3 sk = src.read(uint2(uint(size.x * 0.25f), uint(skyY))).rgb
+                      + src.read(uint2(uint(size.x * 0.50f), uint(skyY))).rgb
+                      + src.read(uint2(uint(size.x * 0.75f), uint(skyY))).rgb;
+            refl = sk / 3.0f;
+            strength = baseStr * 0.55f * skyAmt * smoothstep(0.12f, 0.40f, R.y);
+            if (strength <= 0.002f) return;
+        }
+
+        // đèn đường / đèn hậu tán xạ lấp lánh trên nhựa sần
+        float rl = luma(refl);
+        float glint = smoothstep(0.65f, 1.10f, rl);
+        refl *= 1.0f + 1.6f * glint * rough;
+        strength = saturate(strength * (1.0f + 0.8f * glint * rough));
+
+        dst.write(float4(mix(wetBase, refl, strength), base.a), gid);
+    }
+
+    // ------------------------------ giọt mưa ------------------------------
+    float slideX(float y, float r1, float r3) {
+        return 0.5f + (r1 - 0.5f) * 0.3f + 0.07f * sin(y * 5.0f + r3 * 6.283f) + 0.02f * sin(y * 17.0f + r1 * 9.0f);
+    }
+
+    // Giọt lớn trượt từ trên xuống, có vệt nước và hạt li ti phía sau
+    DropOut slideLayer(float2 st, float t, float cols, float seed, float density) {
+        DropOut o;
+        o.off = float2(0.0f); o.mask = 0.0f; o.trail = 0.0f; o.spec = 0.0f; o.rim = 0.0f;
+
+        float2 sc = float2(st.x * cols, st.y * cols * 0.5f);
+        sc.y += hash11(floor(sc.x) + seed * 13.7f) * 20.0f;
+        float2 id = floor(sc);
+        float2 l = float2(fract(sc.x), fract(sc.y) * 2.0f);
+        float3 r = hash32(id + float2(seed * 17.3f, seed * 5.1f));
+        if (r.x > density) return o;
+
+        float R0 = 0.11f + 0.07f * r.y;
+        float life = fract(t * (0.035f + 0.05f * r.y) + r.z);
+        float s = saturate(life + 0.035f * sin(life * 34.0f + r.z * 6.283f));
+        float py = mix(0.35f, 1.65f, s);
+        float grow = smoothstep(0.0f, 0.06f, life) * (1.0f - smoothstep(0.93f, 1.0f, life));
+        float rad = R0 * grow;
+        if (rad < 0.012f) return o;
+        float tf = 1.0f - smoothstep(0.85f, 1.0f, life);
+        float3 L = normalize(float3(-0.5f, -0.6f, 0.62f));
+
+        float px = slideX(py, r.y, r.z);
+        float2 dv = l - float2(px, py);
+        float dd = length(dv * float2(1.0f, 0.85f)) / rad;
+        float2 nn = dv / rad;
+        float nl = length(nn);
+        if (nl > 1.0f) nn /= nl;
+        nl = min(nl, 1.0f);
+        float hz = sqrt(max(0.0f, 1.0f - nl * nl));
+        float m = 1.0f - smoothstep(0.80f, 1.0f, dd);
+        o.mask = m;
+        o.off = -nn * (rad / cols) * 1.1f * m;
+        o.spec = pow(saturate(dot(normalize(float3(nn, hz)), L)), 28.0f) * m;
+        o.rim = smoothstep(0.6f, 1.0f, nl) * m;
+
+        if (l.y < py && l.y > 0.35f) {
+            float t01 = (l.y - 0.35f) / max(py - 0.35f, 0.02f);
+            float xt = slideX(l.y, r.y, r.z);
+            float cd = l.x - xt;
+            float w = R0 * mix(0.10f, 0.42f, t01);
+            float tm = (1.0f - smoothstep(0.3f * w, w, fabs(cd))) * smoothstep(0.0f, 0.3f, t01) * tf;
+            o.trail = tm;
+            o.off.x += -(cd / max(w, 1e-3f)) * tm * (w / cols) * 0.4f;
+
+            // hạt nước li ti nằm dọc đường trượt
+            float rowsN = 9.0f;
+            float rowId = floor(l.y * rowsN);
+            float3 hb = hash32(float2(rowId + id.x * 31.0f + seed * 3.0f, id.y * 17.0f + 5.0f));
+            if (hb.x > 0.4f) {
+                float by = (rowId + 0.25f + 0.5f * hb.y) / rowsN;
+                if (by < py - 0.6f * R0 && by > 0.4f) {
+                    float br = max(R0 * (0.14f + 0.16f * hb.z) * tf, 1e-3f);
+                    float2 bp = float2(slideX(by, r.y, r.z) + (hb.z - 0.5f) * R0 * 0.9f, by);
+                    float2 bv = l - bp;
+                    float bm = 1.0f - smoothstep(0.7f, 1.0f, length(bv) / br);
+                    if (bm > 0.0f) {
+                        float2 bn = bv / br;
+                        float bl = length(bn);
+                        if (bl > 1.0f) bn /= bl;
+                        bl = min(bl, 1.0f);
+                        float bh = sqrt(max(0.0f, 1.0f - bl * bl));
+                        o.off += -bn * (br / cols) * 1.1f * bm;
+                        o.mask = max(o.mask, bm);
+                        o.spec = max(o.spec, pow(saturate(dot(normalize(float3(bn, bh)), L)), 28.0f) * bm);
+                        o.rim = max(o.rim, smoothstep(0.6f, 1.0f, bl) * bm);
+                    }
+                }
+            }
+        }
+        return o;
+    }
+
+    // Giọt nhỏ bám tại chỗ, thỉnh thoảng rung nhẹ
+    DropOut staticLayer(float2 st, float t, float cols, float seed, float density, float sz) {
+        DropOut o;
+        o.off = float2(0.0f); o.mask = 0.0f; o.trail = 0.0f; o.spec = 0.0f; o.rim = 0.0f;
+
+        float2 sc = st * cols;
+        float2 id = floor(sc);
+        float2 l = fract(sc);
+        float3 r = hash32(id + float2(seed * 11.1f, seed * 3.7f));
+        if (r.x > density) return o;
+
+        float life = 0.5f + 0.5f * sin(t * (0.04f + 0.08f * r.y) * 6.283f + r.z * 6.283f);
+        float vis = smoothstep(0.2f, 0.55f, life);
+        float shake = pow(saturate(sin(t * 1.3f + r.x * 60.0f)), 6.0f);
+        float2 jit = 0.04f * shake * float2(sin(t * 45.0f + r.y * 50.0f), cos(t * 39.0f + r.z * 50.0f));
+        float2 pos = float2(0.5f) + (r.yz - 0.5f) * 0.35f + jit;
+        float rad = sz * (0.45f + 0.55f * r.z) * vis;
+        if (rad < 0.01f) return o;
+
+        float2 dv = l - pos;
+        float2 nn = dv / rad;
+        float nl = length(nn);
+        float m = 1.0f - smoothstep(0.80f, 1.0f, nl);
+        if (nl > 1.0f) nn /= nl;
+        nl = min(nl, 1.0f);
+        float hz = sqrt(max(0.0f, 1.0f - nl * nl));
+        float3 L = normalize(float3(-0.5f, -0.6f, 0.62f));
+        o.mask = m;
+        o.off = -nn * (rad / cols) * 1.1f * m;
+        o.spec = pow(saturate(dot(normalize(float3(nn, hz)), L)), 28.0f) * m;
+        o.rim = smoothstep(0.6f, 1.0f, nl) * m;
+        return o;
+    }
+
+    // ------------------------------ PASS 2: refractive raindrops ------------------------------
+    kernel void ssr_drops(texture2d<float, access::sample> src [[texture(0)]],
+                          texture2d<float, access::write>  dst [[texture(1)]],
+                          constant SSRParams &p                [[buffer(0)]],
+                          uint2 gid                            [[thread_position_in_grid]])
+    {
+        uint W = dst.get_width();
+        uint H = dst.get_height();
+        if (gid.x >= W || gid.y >= H) return;
+        float2 size = float2(float(W), float(H));
+        float2 uv = (float2(gid) + 0.5f) / size;
+        constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+
+        float4 base = src.sample(smp, uv, level(0.0f));
+
+        // độ sáng toàn cảnh: nắng gắt -> ẩn giọt mưa; mưa/hoàng hôn/đêm -> hiện rõ
+        float gl = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                float2 q = float2(0.2f + 0.3f * float(i), 0.2f + 0.3f * float(j));
+                gl += luma(src.sample(smp, q, level(0.0f)).rgb);
+            }
+        }
+        gl /= 9.0f;
+        float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.45f, 0.70f, gl));
+        if (vis < 0.01f) { dst.write(base, gid); return; }
+        float night = 1.0f - smoothstep(0.20f, 0.60f, gl);
+
+        float asp = size.x / size.y;
+        float2 st = float2(uv.x * asp, uv.y);
+        float t = p.time;
+
+        DropOut a = slideLayer(st, t, 4.0f, 1.0f, 0.70f);
+        DropOut b = slideLayer(st, t, 7.0f, 2.0f, 0.65f);
+        DropOut c = staticLayer(st, t, 15.0f, 3.0f, 0.55f, 0.22f);
+        DropOut d = staticLayer(st, t, 38.0f, 4.0f, 0.50f, 0.22f);
+
+        float2 off = a.off + b.off + c.off + d.off;
+        float m = max(max(a.mask, b.mask), max(c.mask, d.mask));
+        float trail = max(a.trail, b.trail);
+        float spec = max(max(a.spec, b.spec), max(c.spec, d.spec));
+        float rim = max(max(a.rim, b.rim), max(c.rim, d.rim));
+
+        float2 offS = float2(off.x / asp, off.y) * vis;
+        float2 suv = uv + offS;
+        float3 col = src.sample(smp, suv, level(0.0f)).rgb;
+
+        // vệt nước: mờ nhẹ và tối nhẹ
+        float2 px = 1.0f / size;
+        float3 blur = (col
+                     + src.sample(smp, suv + float2(px.x * 3.0f, 0.0f), level(0.0f)).rgb
+                     + src.sample(smp, suv - float2(px.x * 3.0f, 0.0f), level(0.0f)).rgb
+                     + src.sample(smp, suv + float2(0.0f, px.y * 3.0f), level(0.0f)).rgb
+                     + src.sample(smp, suv - float2(0.0f, px.y * 3.0f), level(0.0f)).rgb) / 5.0f;
+        col = mix(col, blur * 0.93f, saturate(trail * (1.0f - m) * 0.8f * vis));
+
+        // hình thái giọt: viền tối, lõi sáng nhẹ, điểm sáng phản chiếu
+        col *= 1.0f - rim * 0.38f * vis;
+        col *= 1.0f + 0.10f * m * vis;
+        col += float3(spec * vis * (0.30f + 0.90f * night));
+
+        dst.write(float4(col, base.a), gid);
+    }
+    );
 }
 
 #pragma mark - State
 
 static id<MTLDevice>               gDev;
 static id<MTLComputePipelineState> gPSO;
+static id<MTLComputePipelineState> gPSODrops;
 static id<MTLTexture>              gScratch;
+static id<MTLTexture>              gScratch2;
 static id<MTLTexture>              gDepthCopy;
 static os_unfair_lock              gLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<id<MTLTexture>> *gCand;
@@ -285,6 +642,7 @@ static volatile uint32_t           gDrawW, gDrawH;
 static uint32_t                    gFrame;
 static uint32_t                    gSteps = SSR_MAX_STEPS;
 static BOOL                        gThermalSkip;
+static BOOL                        gLite;
 static BOOL                        gMetalHooked;
 static char                        kDrawKey;
 
@@ -354,6 +712,25 @@ static void fixExistingLayers(void) {
 
 #pragma mark - Pipeline
 
+static id<MTLComputePipelineState> makePSO(id<MTLLibrary> lib, NSString *name) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        SSRLog(@"LỖI: không tìm thấy hàm kernel \"%@\" trong library", name);
+        return nil;
+    }
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [gDev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        SSRLog(@"LỖI tạo MTLComputePipelineState \"%@\": %@ (code %ld)\n%@",
+               name, err.localizedDescription, (long)err.code, err.userInfo);
+        return nil;
+    }
+    SSRLog(@"Pipeline \"%@\" OK. maxThreads=%lu execWidth=%lu", name,
+           (unsigned long)pso.maxTotalThreadsPerThreadgroup,
+           (unsigned long)pso.threadExecutionWidth);
+    return pso;
+}
+
 static BOOL buildPipeline(void) {
     MTLCompileOptions *opt = [MTLCompileOptions new];
     if (@available(iOS 14.0, *)) opt.languageVersion = MTLLanguageVersion2_3;
@@ -367,22 +744,10 @@ static BOOL buildPipeline(void) {
     }
     if (err) SSRLog(@"Cảnh báo khi biên dịch shader: %@", err.localizedDescription);
 
-    id<MTLFunction> fn = [lib newFunctionWithName:@"ssr"];
-    if (!fn) {
-        SSRLog(@"LỖI: không tìm thấy hàm kernel \"ssr\" trong library");
-        return NO;
-    }
-
-    err = nil;
-    gPSO = [gDev newComputePipelineStateWithFunction:fn error:&err];
-    if (!gPSO) {
-        SSRLog(@"LỖI tạo MTLComputePipelineState: %@ (code %ld)\n%@",
-               err.localizedDescription, (long)err.code, err.userInfo);
-        return NO;
-    }
-    SSRLog(@"Pipeline OK. maxThreads=%lu execWidth=%lu",
-           (unsigned long)gPSO.maxTotalThreadsPerThreadgroup,
-           (unsigned long)gPSO.threadExecutionWidth);
+    gPSO = makePSO(lib, @"ssr");
+    if (!gPSO) return NO;
+    gPSODrops = makePSO(lib, @"ssr_drops");
+    if (!gPSODrops) SSRLog(@"Hiệu ứng giọt mưa bị tắt do lỗi pipeline, SSR vẫn chạy bình thường");
     return YES;
 }
 
@@ -436,6 +801,16 @@ static id my_rce(id self, SEL _c, MTLRenderPassDescriptor *d) {
 
 #pragma mark - Encode SSR
 
+static id<MTLTexture> makeScratch(MTLPixelFormat cf, NSUInteger w, NSUInteger h, MTLTextureUsage usage) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cf
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.usage = usage;
+    td.storageMode = MTLStorageModePrivate;
+    return [gDev newTextureWithDescriptor:td];
+}
+
 static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (!gPSO || !cb || !drawable) return;
 
@@ -453,6 +828,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         NSProcessInfo *pi = NSProcessInfo.processInfo;
         NSProcessInfoThermalState ts = pi.thermalState;
         gThermalSkip = (ts == NSProcessInfoThermalStateCritical);
+        gLite = (ts == NSProcessInfoThermalStateSerious) || pi.lowPowerModeEnabled;
         uint32_t s = SSR_MAX_STEPS;
         if (ts == NSProcessInfoThermalStateSerious) s = SSR_MAX_STEPS / 2;
         if (pi.lowPowerModeEnabled) s = MIN(s, SSR_MAX_STEPS / 2);
@@ -491,14 +867,20 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
 
     if (!gScratch || gScratch.width != color.width || gScratch.height != color.height ||
         gScratch.pixelFormat != cf) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cf
-                                                                                      width:color.width
-                                                                                     height:color.height
-                                                                                  mipmapped:NO];
-        td.usage = MTLTextureUsageShaderRead;
-        td.storageMode = MTLStorageModePrivate;
-        gScratch = [gDev newTextureWithDescriptor:td];
+        gScratch = makeScratch(cf, color.width, color.height, MTLTextureUsageShaderRead);
         if (!gScratch) { SSRLog(@"LỖI: không tạo được scratch texture"); return; }
+    }
+
+    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && !gLite;
+    id<MTLTexture> mid = nil;
+    if (useDrops) {
+        if (!gScratch2 || gScratch2.width != color.width || gScratch2.height != color.height ||
+            gScratch2.pixelFormat != cf) {
+            gScratch2 = makeScratch(cf, color.width, color.height,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            if (!gScratch2) { SSRLog(@"LỖI: không tạo được scratch2 texture, tắt giọt mưa"); useDrops = NO; }
+        }
+        mid = gScratch2;
     }
 
     id<MTLTexture> depthSrc = depth;
@@ -506,13 +888,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (needDepthCopy) {
         if (!gDepthCopy || gDepthCopy.width != depth.width || gDepthCopy.height != depth.height ||
             gDepthCopy.pixelFormat != depth.pixelFormat) {
-            MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth.pixelFormat
-                                                                                          width:depth.width
-                                                                                         height:depth.height
-                                                                                      mipmapped:NO];
-            dd.usage = MTLTextureUsageShaderRead;
-            dd.storageMode = MTLStorageModePrivate;
-            gDepthCopy = [gDev newTextureWithDescriptor:dd];
+            gDepthCopy = makeScratch(depth.pixelFormat, depth.width, depth.height, MTLTextureUsageShaderRead);
             if (!gDepthCopy) { SSRLog(@"LỖI: không tạo được depth copy texture"); return; }
             SSR_LOG_ONCE(@"depth không có ShaderRead, dùng blit copy sang texture riêng");
         }
@@ -520,6 +896,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     }
 
     SSRParams prm;
+    memset(&prm, 0, sizeof(prm));
     prm.nearZ        = SSR_NEAR_Z;
     prm.farZ         = SSR_FAR_Z;
     prm.tanHalfFovY  = tanf(SSR_FOV_Y_DEG * (float)M_PI / 360.0f);
@@ -531,9 +908,16 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.thickness    = SSR_THICKNESS;
     prm.intensity    = SSR_INTENSITY;
     prm.f0           = SSR_F0;
-    prm.minUpNormal  = SSR_MIN_UP_NORMAL;
+    prm.carMinN      = SSR_CAR_MIN_N;
+    prm.carMaxN      = SSR_CAR_MAX_N;
     prm.frameIndex   = gFrame;
-    prm.pad0         = 0;
+    prm.time         = (float)fmod(CACurrentMediaTime(), 7200.0);
+    prm.rain         = SSR_RAIN_AMOUNT;
+    prm.roadRough    = SSR_ROAD_ROUGH;
+    prm.puddleAmount = SSR_PUDDLE_AMOUNT;
+    prm.wetDark      = SSR_WET_DARKEN;
+    prm.wetContrast  = SSR_WET_CONTRAST;
+    prm.dropStrength = SSR_DROP_STRENGTH;
 
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     if (!bl) return;
@@ -543,19 +927,30 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
 
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     if (!ce) return;
+    MTLSize tg = MTLSizeMake(8, 8, 1);
+    MTLSize g  = MTLSizeMake((color.width + 7) / 8, (color.height + 7) / 8, 1);
+
+    // Pass 1: nhựa đường ướt + SSR
     [ce setComputePipelineState:gPSO];
     [ce setTexture:gScratch  atIndex:0];
     [ce setTexture:depthSrc  atIndex:1];
-    [ce setTexture:color     atIndex:2];
+    [ce setTexture:(useDrops ? mid : color) atIndex:2];
     [ce setBytes:&prm length:sizeof(prm) atIndex:0];
-    MTLSize tg = MTLSizeMake(8, 8, 1);
-    MTLSize g  = MTLSizeMake((color.width + 7) / 8, (color.height + 7) / 8, 1);
     [ce dispatchThreadgroups:g threadsPerThreadgroup:tg];
+
+    // Pass 2: giọt mưa khúc xạ trên ống kính
+    if (useDrops) {
+        [ce setComputePipelineState:gPSODrops];
+        [ce setTexture:mid   atIndex:0];
+        [ce setTexture:color atIndex:1];
+        [ce setBytes:&prm length:sizeof(prm) atIndex:0];
+        [ce dispatchThreadgroups:g threadsPerThreadgroup:tg];
+    }
     [ce endEncoding];
 
-    SSR_LOG_ONCE(@"SSR hoạt động: color=%lux%lu fmt=%lu depth=%lux%lu reversed=%d steps=%u",
+    SSR_LOG_ONCE(@"SSR hoạt động: color=%lux%lu fmt=%lu depth=%lux%lu reversed=%d steps=%u drops=%d",
                  (unsigned long)color.width, (unsigned long)color.height, (unsigned long)cf,
-                 (unsigned long)depth.width, (unsigned long)depth.height, reversed, gSteps);
+                 (unsigned long)depth.width, (unsigned long)depth.height, reversed, gSteps, useDrops);
 }
 
 #pragma mark - Hook command buffer

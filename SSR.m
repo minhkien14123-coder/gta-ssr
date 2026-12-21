@@ -110,8 +110,7 @@ static void SSRLog(NSString *fmt, ...) {
             NSDictionary *a = [fm attributesOfItemAtPath:path error:nil];
             if ([a fileSize] > (1u << 20)) [fm removeItemAtPath:path error:nil];
         }
-        NSString *line = [NSString stringWithFormat:@"%@ %@
-", [f stringFromDate:NSDate.date], msg];
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [f stringFromDate:NSDate.date], msg];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
         if (![fm fileExistsAtPath:path]) {
             [data writeToFile:path atomically:NO];
@@ -172,9 +171,7 @@ typedef struct {
 #define SSR_MSL(...) @#__VA_ARGS__
 
 static NSString *ssrShaderSource(void) {
-    return @"#include <metal_stdlib>
-using namespace metal;
-"
+    return @"#include <metal_stdlib>\nusing namespace metal;\n"
     SSR_MSL(
     struct SSRParams {
         float nearZ;

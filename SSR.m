@@ -728,6 +728,7 @@ static uint32_t                    gFrame;
 static uint32_t                    gSteps = SSR_MAX_STEPS;
 static BOOL                        gThermalSkip;
 static BOOL                        gLite;
+static BOOL                        gHot;    // chỉ khi máy nóng (Serious): mới tắt giọt mưa
 static BOOL                        gMetalHooked;
 static char                        kDrawKey;
 
@@ -964,6 +965,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         NSProcessInfoThermalState ts = pi.thermalState;
         gThermalSkip = (ts == NSProcessInfoThermalStateCritical);
         gLite = (ts == NSProcessInfoThermalStateSerious) || pi.lowPowerModeEnabled;
+        gHot  = (ts == NSProcessInfoThermalStateSerious);   // Low Power Mode chỉ giảm số bước ray, vẫn giữ giọt mưa
         uint32_t s = SSR_MAX_STEPS;
         if (ts == NSProcessInfoThermalStateSerious) s = SSR_MAX_STEPS / 2;
         if (pi.lowPowerModeEnabled) s = MIN(s, SSR_MAX_STEPS / 2);
@@ -1031,7 +1033,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         if (!gScratch) { SSRLog(@"LỖI: không tạo được scratch texture"); return; }
     }
 
-    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && !gLite && (gRainAmt > 0.01f);
+    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && !gHot && (gRainAmt > 0.01f);
     id<MTLTexture> mid = nil;
     if (useDrops) {
         if (!gScratch2 || gScratch2.width != color.width || gScratch2.height != color.height ||
@@ -1120,6 +1122,13 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     }
     [ce endEncoding];
 
+    if (SSR_DROPS_ENABLED && !useDrops) {
+        static uint32_t sDropWhy = 0;
+        if (sDropWhy < 3 && (gFrame % 300) == 1) {
+            sDropWhy++;
+            SSRLog(@"giọt mưa đang TẮT: rain=%.2f (cần >0.01, đặt trong ssr.ini) hot=%d psoDrops=%d", gRainAmt, gHot, gPSODrops != nil);
+        }
+    }
     SSR_LOG_ONCE(@"SSR hoạt động: color=%lux%lu fmt=%lu depth=%lux%lu reversed=%d steps=%u drops=%d",
                  (unsigned long)color.width, (unsigned long)color.height, (unsigned long)cf,
                  (unsigned long)depth.width, (unsigned long)depth.height, reversed, gSteps, useDrops);

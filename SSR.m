@@ -49,9 +49,15 @@
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
-#define SSR_RAIN_AMOUNT       1.0f     // mặc định 0..1 lượng mưa trên kính (đổi lúc chơi bằng Documents/ssr.ini: rain=0 để tắt)
+#define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
+#define SSR_AUTO_E            0.020f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
+#define SSR_AUTO_T            0.50f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
+#define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
+#define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 #define SSR_DROP_DENSITY      1.0f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
+#define SSR_DESTREAK          0.85f    // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
+#define SSR_DESTREAK_RADIUS   0.0055f  // bán kính dò vệt (nhân chiều cao màn hình). Vệt to thì tăng lên 0.008
 #define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
 // ======================================================================
 
@@ -145,6 +151,8 @@ typedef struct {
     float    maxLod;
     float    dropDensity;
     float    flashAmt;
+    float    destreak;
+    float    destreakR;
 } SSRParams;
 
 // Stringify nguyên khối MSL (không dùng #directive bên trong thân macro).
@@ -183,6 +191,8 @@ static NSString *ssrShaderSource(void) {
         float maxLod;
         float dropDensity;
         float flashAmt;
+        float destreak;
+        float destreakR;
     };
 
     struct DropOut {
@@ -560,8 +570,8 @@ static NSString *ssrShaderSource(void) {
         float hz = sqrt(max(0.0f, 1.0f - nl * nl));
         float m = 1.0f - smoothstep(0.80f, 1.0f, dd);
         o.mask = m;
-        o.off = -nn * (rad / cols) * 1.1f * m;
-        o.spec = pow(saturate(dot(normalize(float3(nn, hz)), L)), 28.0f) * m;
+        o.off = -nn * (rad / cols) * 1.7f * m;
+        o.spec = pow(saturate(dot(normalize(float3(nn, hz)), L)), 60.0f) * m;
         o.rim = smoothstep(0.6f, 1.0f, nl) * m;
 
         if (l.y < py && l.y > 0.35f) {
@@ -590,9 +600,9 @@ static NSString *ssrShaderSource(void) {
                         if (bl > 1.0f) bn /= bl;
                         bl = min(bl, 1.0f);
                         float bh = sqrt(max(0.0f, 1.0f - bl * bl));
-                        o.off += -bn * (br / cols) * 1.1f * bm;
+                        o.off += -bn * (br / cols) * 1.7f * bm;
                         o.mask = max(o.mask, bm);
-                        o.spec = max(o.spec, pow(saturate(dot(normalize(float3(bn, bh)), L)), 28.0f) * bm);
+                        o.spec = max(o.spec, pow(saturate(dot(normalize(float3(bn, bh)), L)), 60.0f) * bm);
                         o.rim = max(o.rim, smoothstep(0.6f, 1.0f, bl) * bm);
                     }
                 }
@@ -629,10 +639,65 @@ static NSString *ssrShaderSource(void) {
         float hz = sqrt(max(0.0f, 1.0f - nl * nl));
         float3 L = normalize(float3(-0.5f, -0.6f, 0.62f));
         o.mask = m;
-        o.off = -nn * (rad / cols) * 1.1f * m;
-        o.spec = pow(saturate(dot(normalize(float3(nn, hz)), L)), 28.0f) * m;
+        o.off = -nn * (rad / cols) * 1.7f * m;
+        o.spec = pow(saturate(dot(normalize(float3(nn, hz)), L)), 60.0f) * m;
         o.rim = smoothstep(0.6f, 1.0f, nl) * m;
         return o;
+    }
+
+    // ------------------------------ dò mưa của game (lưới 96x54, đọc lại ở CPU) ------------------------------
+    kernel void ssr_probe(texture2d<float, access::sample> src [[texture(0)]],
+                          device float *outE                   [[buffer(1)]],
+                          constant SSRParams &p                [[buffer(0)]],
+                          uint2 gid                            [[thread_position_in_grid]])
+    {
+        if (gid.x >= 96u || gid.y >= 54u) return;
+        float2 uv = (float2(gid) + 0.5f) / float2(96.0f, 54.0f);
+        float e = 0.0f;
+        bool hud = (uv.x < 0.24f && uv.y > 0.78f) || (uv.y < 0.10f && uv.x > 0.78f) || (uv.y > 0.86f && uv.x > 0.70f);
+        if (!hud) {
+            constexpr sampler s2(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 size = float2(float(src.get_width()), float(src.get_height()));
+            float rpx = max(2.0f, p.destreakR * size.y);
+            float2 o  = float2(rpx) / size;
+            float2 od = o * 0.7071f;
+            float lc = luma(src.sample(s2, uv, level(0.0f)).rgb);
+            float lL = luma(src.sample(s2, uv + float2(-o.x, 0.0f), level(0.0f)).rgb);
+            float lR = luma(src.sample(s2, uv + float2( o.x, 0.0f), level(0.0f)).rgb);
+            float lU = luma(src.sample(s2, uv + float2(0.0f, -o.y), level(0.0f)).rgb);
+            float lD = luma(src.sample(s2, uv + float2(0.0f,  o.y), level(0.0f)).rgb);
+            float a1 = luma(src.sample(s2, uv + float2(-od.x, -od.y), level(0.0f)).rgb);
+            float a2 = luma(src.sample(s2, uv + float2( od.x,  od.y), level(0.0f)).rgb);
+            float b1 = luma(src.sample(s2, uv + float2( od.x, -od.y), level(0.0f)).rgb);
+            float b2 = luma(src.sample(s2, uv + float2(-od.x,  od.y), level(0.0f)).rgb);
+            float bg = min(min(max(lL, lR), max(lU, lD)), min(max(a1, a2), max(b1, b2)));
+            e = clamp(lc - bg, 0.0f, 0.35f);
+        }
+        outE[gid.y * 96u + gid.x] = e;
+    }
+
+    // Xoá vệt mưa mảnh sáng của game: lấy "nền" = min của max(từng cặp đối xứng). Đường mảnh sáng (mọi hướng) bị loại,
+    // cạnh vật thể thì giữ nguyên. Nét rất sáng (chữ HUD, đèn) được bảo vệ bằng gate theo độ chênh.
+    float3 destreakRain(texture2d<float, access::sample> src, float2 uv, float2 size, float3 c,
+                        constant SSRParams &p)
+    {
+        if (p.destreak < 0.01f) return c;
+        constexpr sampler s2(coord::normalized, address::clamp_to_edge, filter::linear);
+        float rpx = max(2.0f, p.destreakR * size.y);
+        float2 o  = float2(rpx) / size;
+        float2 od = o * 0.7071f;
+        float3 L  = src.sample(s2, uv + float2(-o.x, 0.0f), level(0.0f)).rgb;
+        float3 R  = src.sample(s2, uv + float2( o.x, 0.0f), level(0.0f)).rgb;
+        float3 U  = src.sample(s2, uv + float2(0.0f, -o.y), level(0.0f)).rgb;
+        float3 D  = src.sample(s2, uv + float2(0.0f,  o.y), level(0.0f)).rgb;
+        float3 UL = src.sample(s2, uv + float2(-od.x, -od.y), level(0.0f)).rgb;
+        float3 DR = src.sample(s2, uv + float2( od.x,  od.y), level(0.0f)).rgb;
+        float3 UR = src.sample(s2, uv + float2( od.x, -od.y), level(0.0f)).rgb;
+        float3 DL = src.sample(s2, uv + float2(-od.x,  od.y), level(0.0f)).rgb;
+        float3 bg = min(min(max(L, R), max(U, D)), min(max(UL, DR), max(UR, DL)));
+        float3 diff = max(c - bg, float3(0.0f));
+        float gate = 1.0f - smoothstep(0.22f, 0.45f, luma(diff));
+        return c - diff * (p.destreak * gate);
     }
 
     // ------------------------------ PASS 2: refractive raindrops ------------------------------
@@ -660,7 +725,7 @@ static NSString *ssrShaderSource(void) {
         }
         gl /= 9.0f;
         float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.55f, 0.85f, gl));
-        if (vis < 0.01f) { dst.write(base, gid); return; }
+        if (vis < 0.01f) { dst.write(float4(destreakRain(src, uv, size, base.rgb, p), base.a), gid); return; }
         float night = 1.0f - smoothstep(0.20f, 0.60f, gl);
 
         float asp = size.x / size.y;
@@ -669,11 +734,11 @@ static NSString *ssrShaderSource(void) {
 
         // Khớp video: giọt li ti dày đặc, giọt vừa thưa, giọt lớn trượt rất ít.
         float dd = p.dropDensity;
-        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.05f * dd);          // giọt lớn trượt (hiếm)
-        DropOut b = slideLayer(st, t, 15.0f, 2.0f, 0.07f * dd);          // giọt vừa trượt
-        DropOut c = staticLayer(st, t, 22.0f, 3.0f, 0.10f * dd, 0.16f);  // giọt vừa bám
-        DropOut d = staticLayer(st, t, 45.0f, 4.0f, 0.10f * dd, 0.18f);  // giọt nhỏ
-        DropOut e = staticLayer(st, t, 80.0f, 5.0f, 0.12f * dd, 0.20f);  // giọt li ti
+        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.025f * dd);         // giọt lớn trượt (rất hiếm)
+        DropOut b = slideLayer(st, t, 22.0f, 2.0f, 0.06f * dd);          // giọt vừa trượt
+        DropOut c = staticLayer(st, t, 34.0f, 3.0f, 0.07f * dd, 0.15f);  // giọt vừa bám
+        DropOut d = staticLayer(st, t, 60.0f, 4.0f, 0.12f * dd, 0.18f);  // giọt nhỏ
+        DropOut e = staticLayer(st, t, 110.0f, 5.0f, 0.16f * dd, 0.20f); // giọt li ti
 
         float2 off = a.off + b.off + c.off + d.off + e.off;
         float m = max(max(max(a.mask, b.mask), max(c.mask, d.mask)), e.mask);
@@ -684,6 +749,7 @@ static NSString *ssrShaderSource(void) {
         float2 offS = float2(off.x / asp, off.y) * vis;
         float2 suv = uv + offS;
         float3 col = src.sample(smp, suv, level(0.0f)).rgb;
+        col = destreakRain(src, suv, size, col, p);
 
         // vệt nước: mờ nhẹ và tối nhẹ
         float2 px = 1.0f / size;
@@ -695,8 +761,8 @@ static NSString *ssrShaderSource(void) {
         col = mix(col, blur * 0.93f, saturate(trail * (1.0f - m) * 0.8f * vis));
 
         // hình thái giọt: viền tối, lõi sáng nhẹ, điểm sáng phản chiếu
-        col *= 1.0f - rim * 0.38f * vis;
-        col *= 1.0f + 0.10f * m * vis;
+        col *= 1.0f - rim * 0.22f * vis;
+        col *= 1.0f + 0.04f * m * vis;
         col += float3(spec * vis * (0.30f + 0.90f * night + 2.5f * p.flashAmt));   // giọt lóe sáng khi chớp
 
         // sấm chớp: cả khung sáng lên xanh trắng, bầu trời sáng hơn
@@ -730,6 +796,10 @@ static BOOL                        gThermalSkip;
 static BOOL                        gLite;
 static BOOL                        gHot;
 static BOOL                        gDropsUser = YES;   // ssr.ini: drops=0 để tắt tay
+static id<MTLComputePipelineState> gPSOProbe;
+static id<MTLBuffer>               gProbeBuf[3];
+static float                       gPrevE[SSR_PROBE_W * SSR_PROBE_H];
+static BOOL                        gHavePrev;
 static BOOL                        gMetalHooked;
 static char                        kDrawKey;
 
@@ -837,6 +907,14 @@ static BOOL buildPipeline(void) {
     gPSODrops = makePSO(lib, @"ssr_drops");
     if (!gPSODrops) SSRLog(@"Hiệu ứng giọt mưa bị tắt do lỗi pipeline, SSR vẫn chạy bình thường");
 #endif
+    gPSOProbe = makePSO(lib, @"ssr_probe");
+    if (gPSOProbe) {
+        for (int i = 0; i < 3; i++)
+            gProbeBuf[i] = [gDev newBufferWithLength:SSR_PROBE_W * SSR_PROBE_H * sizeof(float)
+                                             options:MTLResourceStorageModeShared];
+        if (!gProbeBuf[0] || !gProbeBuf[1] || !gProbeBuf[2]) gPSOProbe = nil;
+    }
+    if (!gPSOProbe) SSRLog(@"dò mưa tự động không khả dụng: chế độ TỰ ĐỘNG sẽ luôn bật mưa");
     return YES;
 }
 
@@ -900,8 +978,13 @@ static id<MTLTexture> makeScratch(MTLPixelFormat cf, NSUInteger w, NSUInteger h,
     return [gDev newTextureWithDescriptor:td];
 }
 
-static float gRainAmt = SSR_RAIN_AMOUNT;
+static float gRainAmt = 0.0f;                  // mưa hiệu dụng 0..1 đã làm mượt (tự tính mỗi frame)
+static int   gRainMode = SSR_RAIN_MODE;        // 0 auto, 1 bật, 2 tắt
+static volatile BOOL gAutoRaining;
+static float gThrE = SSR_AUTO_E, gThrT = SSR_AUTO_T;
 static float gDropDensity = SSR_DROP_DENSITY;
+static float gDestreak = SSR_DESTREAK;
+static NSDate *gIniDate;
 static BOOL  gFlashOn = (SSR_LIGHTNING != 0);
 static double gNextFlash = 0.0;
 static double gFlashStart = -100.0;
@@ -916,15 +999,25 @@ static void ssrReloadConfig(void) {
                      iniPath, gRainAmt, gDropDensity, gFlashOn);
         return;
     }
+    NSDate *md = [[NSFileManager.defaultManager attributesOfItemAtPath:iniPath error:nil] fileModificationDate];
+    if (md && gIniDate && [md isEqualToDate:gIniDate]) return;   // file chưa đổi: không ghi đè nút bật/tắt trong game
+    gIniDate = md;
     SSR_LOG_ONCE(@"đã đọc ssr.ini tại %@", iniPath);
     for (NSString *line in [t componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
         NSString *l = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         if ([l hasPrefix:@"rain="]) {
-            float v = [[l substringFromIndex:5] floatValue];
-            gRainAmt = MAX(0.0f, MIN(1.0f, v));
+            NSString *v = [[l substringFromIndex:5] lowercaseString];
+            if ([v hasPrefix:@"auto"]) gRainMode = 0;
+            else gRainMode = ([v floatValue] > 0.01f) ? 1 : 2;
+        } else if ([l hasPrefix:@"auto_e="]) {
+            gThrE = [[l substringFromIndex:7] floatValue];
+        } else if ([l hasPrefix:@"auto_t="]) {
+            gThrT = [[l substringFromIndex:7] floatValue];
         } else if ([l hasPrefix:@"density="]) {
             float v = [[l substringFromIndex:8] floatValue];
             gDropDensity = MAX(0.0f, MIN(3.0f, v));
+        } else if ([l hasPrefix:@"destreak="]) {
+            gDestreak = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:9] floatValue]));
         } else if ([l hasPrefix:@"drops="]) {
             gDropsUser = ([[l substringFromIndex:6] floatValue] > 0.5f);
         } else if ([l hasPrefix:@"flash="]) {
@@ -950,6 +1043,86 @@ static float ssrFlash(void) {
     return (float)fmin(1.0, fmax(a, fmax(b, c)));
 }
 
+// Chạy ở callback khi GPU xong frame: tính độ "mưa" từ lưới dò rồi quyết định bật/tắt (có trễ để không nhấp nháy).
+static void ssrProbeConsume(uint32_t idx) {
+    id<MTLBuffer> bf = gProbeBuf[idx];
+    if (!bf) return;
+    const float *e = (const float *)bf.contents;
+    const uint32_t n = SSR_PROBE_W * SSR_PROBE_H;
+    double sum = 0.0, dsum = 0.0;
+    BOOL have = gHavePrev;
+    for (uint32_t i = 0; i < n; i++) {
+        sum += e[i];
+        if (have) dsum += fabsf(e[i] - gPrevE[i]);
+        gPrevE[i] = e[i];
+    }
+    gHavePrev = YES;
+    float E = (float)(sum / n);
+    float T = have ? (float)(dsum / n) / (E + 0.004f) : 0.0f;
+    static float eE, eT;
+    static double since, lastTrue, lastLog;
+    eE += (E - eE) * 0.08f;
+    eT += (T - eT) * 0.08f;
+    double now = CACurrentMediaTime();
+    BOOL score = (eE > gThrE) && (eT > gThrT);
+    if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
+    if (!gAutoRaining && score && (now - since) > 1.0) gAutoRaining = YES;
+    else if (gAutoRaining && !score && (now - lastTrue) > 4.0) gAutoRaining = NO;
+    if (now - lastLog > 2.0) {
+        lastLog = now;
+        SSRLog(@"auto mưa: E=%.4f T=%.2f (ngưỡng E>%.3f T>%.2f) => %@", eE, eT, gThrE, gThrT,
+               gAutoRaining ? @"ĐANG MƯA" : @"không mưa");
+    }
+}
+
+static NSString *rainTitle(void) {
+    return gRainMode == 0 ? @"MƯA: TỰ ĐỘNG" : (gRainMode == 1 ? @"MƯA: BẬT" : @"MƯA: TẮT");
+}
+
+#pragma mark - Nút bật/tắt mưa trong game
+
+@interface SSRToggle : NSObject
++ (void)tap:(UIButton *)b;
+@end
+@implementation SSRToggle
++ (void)tap:(UIButton *)b {
+    gRainMode = (gRainMode + 1) % 3;   // TỰ ĐỘNG -> BẬT -> TẮT
+    [b setTitle:rainTitle() forState:UIControlStateNormal];
+    SSRLog(@"nút mưa: mode=%d (0=tự động, 1=bật, 2=tắt)", gRainMode);
+}
+@end
+
+static UIButton *gToggleBtn;
+
+static void installToggleButton(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gToggleBtn) return;
+        UIWindow *win = nil;
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) { if (w.isKeyWindow) { win = w; break; } }
+            if (win) break;
+        }
+        if (!win) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ installToggleButton(); });
+            return;
+        }
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(win.bounds.size.width - 128, win.safeAreaInsets.top + 6, 120, 26);
+        b.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+        b.layer.cornerRadius = 8;
+        b.alpha = 0.65;
+        b.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+        [b setTitle:rainTitle() forState:UIControlStateNormal];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        [b addTarget:[SSRToggle class] action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+        b.layer.zPosition = 10000;
+        [win addSubview:b];
+        gToggleBtn = b;
+        SSRLog(@"đã gắn nút bật/tắt mưa");
+    });
+}
+
 static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (!gPSO || !cb || !drawable) return;
 #if SSR_DEBUG_BYPASS
@@ -968,6 +1141,19 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
 
     gFrame++;
     if ((gFrame % 120) == 1) ssrReloadConfig();
+
+    // mưa hiệu dụng: theo chế độ, chuyển mượt (vào 1 giây, ra 2.5 giây)
+    {
+        static double lastT = 0.0;
+        double nowT = CACurrentMediaTime();
+        float dt = lastT > 0.0 ? (float)fmin(0.2, nowT - lastT) : 0.016f;
+        lastT = nowT;
+        float target = (gRainMode == 1) ? 1.0f : (gRainMode == 2) ? 0.0f
+                     : ((gPSOProbe == nil || gAutoRaining) ? 1.0f : 0.0f);
+        float stp = dt / (target > gRainAmt ? 1.0f : 2.5f);
+        gRainAmt = (target > gRainAmt) ? MIN(target, gRainAmt + stp) : MAX(target, gRainAmt - stp);
+        if (gRainMode != 0) { gHavePrev = NO; }
+    }
     if ((gFrame % 60) == 1) {
         NSProcessInfo *pi = NSProcessInfo.processInfo;
         NSProcessInfoThermalState ts = pi.thermalState;
@@ -1095,6 +1281,8 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.streak        = SSR_STREAK;
     prm.dropDensity   = gDropDensity;
     prm.flashAmt      = ssrFlash();
+    prm.destreak      = gDestreak;
+    prm.destreakR     = SSR_DESTREAK_RADIUS;
     prm.maxLod        = (float)MIN((NSUInteger)7, gScratch.mipmapLevelCount - 1);
 
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -1111,6 +1299,17 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (!ce) return;
     MTLSize tg = MTLSizeMake(8, 8, 1);
     MTLSize g  = MTLSizeMake((color.width + 7) / 8, (color.height + 7) / 8, 1);
+
+    // dò mưa (chỉ ở chế độ TỰ ĐỘNG)
+    if (gPSOProbe && gRainMode == 0) {
+        uint32_t pidx = gFrame % 3;
+        [ce setComputePipelineState:gPSOProbe];
+        [ce setTexture:gScratch atIndex:0];
+        [ce setBuffer:gProbeBuf[pidx] offset:0 atIndex:1];
+        [ce setBytes:&prm length:sizeof(prm) atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((SSR_PROBE_W + 7) / 8, (SSR_PROBE_H + 7) / 8, 1) threadsPerThreadgroup:tg];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { ssrProbeConsume(pidx); }];
+    }
 
     // Pass 1: nhựa đường ướt + SSR
     [ce setComputePipelineState:gPSO];
@@ -1204,6 +1403,7 @@ __attribute__((constructor)) static void ssr_init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         fixExistingLayers();
         installMetalHooks();
+        installToggleButton();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         fixExistingLayers();

@@ -30,33 +30,35 @@
 #define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
 #define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         1.35f    // độ mạnh phản chiếu
-#define SSR_F0                0.035f   // độ phản xạ cơ bản (Fresnel)
+#define SSR_INTENSITY         1.9f     // độ mạnh phản chiếu (sơn xe dùng nguyên giá trị này; đường được giảm riêng trong shader)
+#define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
 #define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
 #define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
 
 // ---- chống gương: độ nhám + trần phản xạ ----
-#define SSR_ROAD_MAX_REFL     0.20f    // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
-#define SSR_PUDDLE_MAX_REFL   0.34f    // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
+#define SSR_SPARKLE           0.8f     // hạt lấp lánh trắng trên nhựa ướt (0 = tắt, 1.2 = nhiều). Giống ảnh mẫu: đường sần, nhiều đốm sáng
+#define SSR_ROAD_MAX_REFL     0.26f   // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
+#define SSR_PUDDLE_MAX_REFL   0.72f   // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
 #define SSR_BLUR_BASE         2.6f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
 #define SSR_BLUR_DIST         0.20f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
 #define SSR_STREAK            3.6f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
 
 #define SSR_ROAD_ROUGH        0.75f    // độ nhám hạt nhựa đường (0..1+)
-#define SSR_PUDDLE_AMOUNT     0.30f    // tỉ lệ vũng nước trên mặt đường (0..1)
+#define SSR_PUDDLE_AMOUNT     0.42f   // tỉ lệ vũng nước trên mặt đường (0..1)
 #define SSR_WET_DARKEN        0.16f    // độ tối của nhựa đường ẩm
 #define SSR_WET_CONTRAST      0.06f    // tăng tương phản nhựa đường ẩm
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
-#define SSR_DROPS_ENABLED     0        // bật giọt mưa trên ống kính (0 = tắt hẳn)
-#define SSR_RAIN_MODE         2        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
+#define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
+#define SSR_RAIN_MODE         1        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
 #define SSR_AUTO_E            0.020f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
 #define SSR_AUTO_T            0.50f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
+#define SSR_DROP_EDGE         0.50f    // giọt mưa chỉ bám 2 bên màn hình: 0 = phủ cả màn, 0.5 = chỉ ~1/4 mỗi bên, 0.7 = sát mép hơn. ssr.ini: edge=0.4
 #define SSR_DROP_DENSITY      1.0f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
-#define SSR_DESTREAK          0.85f    // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
+#define SSR_DESTREAK          0.0f     // (đã tắt: bước này làm mờ cả khung hình) // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
 #define SSR_DESTREAK_RADIUS   0.0055f  // bán kính dò vệt (nhân chiều cao màn hình). Vệt to thì tăng lên 0.008
 #define SSR_LIGHTNING         0        // 1 = thêm chớp sáng ngẫu nhiên khi đang mưa (hoặc ssr.ini -> flash=1)
 // ======================================================================
@@ -153,6 +155,8 @@ typedef struct {
     float    flashAmt;
     float    destreak;
     float    destreakR;
+    float    sparkle;
+    float    dropEdge;
 } SSRParams;
 
 // Stringify nguyên khối MSL (không dùng #directive bên trong thân macro).
@@ -193,6 +197,8 @@ static NSString *ssrShaderSource(void) {
         float flashAmt;
         float destreak;
         float destreakR;
+        float sparkle;
+        float dropEdge;
     };
 
     struct DropOut {
@@ -403,7 +409,7 @@ static NSString *ssrShaderSource(void) {
         float lowN = fbm(wp * 0.40f + float2(3.1f, 7.7f), 4);
         float mval = 0.55f * darkness + 0.75f * lowN;
         float thr = mix(1.05f, 0.45f, saturate(p.puddleAmount));
-        float puddle = smoothstep(thr - 0.16f, thr + 0.16f, mval);   // mép mềm: không có mảng gương cứng
+        float puddle = smoothstep(thr - 0.10f, thr + 0.10f, mval);   // vũng có ranh giới rõ hơn như ảnh mẫu, mép vẫn mềm
 
         // ---- nhựa đường ẩm: tối hơn + tương phản hơn ----
         float wetK = roadW * mix(1.0f, 1.25f, puddle);
@@ -431,7 +437,22 @@ static NSString *ssrShaderSource(void) {
             float2 gradN = float2(fbm(fp + float2(eps, 0.0f), 4) - h0,
                                   fbm(fp + float2(0.0f, eps), 4) - h0) / eps;
             float2 g = gradTex * 3.0f + gradN * 0.35f;
-            float amp = min(p.roadRough * 0.6f * rough * distFadeN, 0.035f) + min(0.03f * puddle * roadW, 0.006f);
+            float amp = min(p.roadRough * 0.6f * rough * distFadeN, 0.05f) + min(0.05f * puddle * roadW, 0.010f);
+
+            // hạt lấp lánh: nơi texture đường có tương phản cục bộ cao sẽ bắt sáng bầu trời (đường sần ướt)
+            float contrastL = length(gradTex) / (lumB + 0.06f);
+            float spark = smoothstep(0.30f, 0.90f, contrastL) * rough * distFadeN * p.sparkle
+                        * (1.0f - smoothstep(0.25f, 0.60f, lumB));
+            if (spark > 0.001f) {
+                constexpr sampler smpK(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+                float kLod = min(4.0f, p.maxLod);
+                float3 skc = (src.sample(smpK, float2(0.25f, 0.06f), level(kLod)).rgb
+                            + src.sample(smpK, float2(0.50f, 0.06f), level(kLod)).rgb
+                            + src.sample(smpK, float2(0.75f, 0.06f), level(kLod)).rgb) / 3.0f;
+                skc = max(mix(skc, float3(luma(skc)), 0.5f), float3(0.30f));
+                wetBase += skc * spark * 0.8f;
+                dst.write(float4(wetBase, base.a), gid);
+            }
 
             float3 upv = (fabs(N.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
             float3 T = normalize(cross(upv, N));
@@ -493,7 +514,9 @@ static NSString *ssrShaderSource(void) {
         float maxStr = mix(mix(p.roadMaxRefl, p.puddleMaxRefl, puddle * roadW), 0.28f, saturate(paintW));
         float fineN = fbm(wp * 2.3f + float2(11.7f, 4.3f), 3);
         float damp = mix(0.30f, 1.0f, smoothstep(0.30f, 0.70f, 0.6f * lowN + 0.4f * fineN));   // loang lổ: chỗ ẩm nhiều / ít
-        float baseStr = min(saturate(F * p.intensity * surfW * mix(1.0f, damp, roadW)), maxStr) * dirFade * surfFade;
+        damp = mix(damp, 1.0f, puddle);                    // vũng nước luôn ẩm đều, không loang
+        float roadK = mix(1.0f, 0.5f, saturate(roadW * (1.0f - puddle)));   // chỉ giảm phản xạ trên đường khô-ẩm; vũng và sơn xe giữ nguyên
+        float baseStr = min(saturate(F * p.intensity * surfW * roadK * mix(1.0f, damp, roadW)), maxStr) * dirFade * surfFade;
 
         if (hit) {
             float2 e2 = min(hitUV, float2(1.0f) - hitUV);
@@ -503,12 +526,13 @@ static NSString *ssrShaderSource(void) {
             if (strength <= 0.002f) return;
 
             // bán kính mờ (pixel): nền + theo khoảng cách + theo độ nhám hạt nhựa
-            float rr = (p.blurBase + p.blurDist * hitT) * size.y * 0.002f;
-            rr *= mix(1.0f, 0.80f, puddle * roadW);            // vũng nước: hơi nét hơn nhưng vẫn mềm (không thành gương)
+            float pk = saturate(paintW);                        // xe giữ độ nét như bản gốc (1.5 / 0.12), đường dùng độ mờ mới
+            float rr = (mix(p.blurBase, 1.5f, pk) + mix(p.blurDist, 0.12f, pk) * hitT) * size.y * 0.002f;
+            rr *= mix(1.0f, 0.30f, puddle * roadW);            // vũng nước: phản chiếu khá nét như ảnh mẫu, đường vẫn mờ
             rr *= mix(1.0f, 0.60f, saturate(paintW));          // sơn xe: nét hơn đường
             rr *= 1.0f + 0.6f * rough * p.roadRough;           // nhựa sần: tán xạ rộng hơn
             rr = clamp(rr, 1.0f, 56.0f);
-            float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.3f * puddle);
+            float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.85f * puddle);
             refl = gatherRefl(src, hitUV, rr, stretch, jitter, p);
         } else {
             // tia thoát lên trời: vũng nước phản chiếu màu bầu trời
@@ -528,12 +552,13 @@ static NSString *ssrShaderSource(void) {
         // đèn đường / đèn hậu tán xạ lấp lánh trên nhựa sần
         float rl = luma(refl);
         float glint = smoothstep(0.65f, 1.10f, rl);
-        refl *= 1.0f + 1.8f * glint * rough;
+        refl *= 1.0f + 2.4f * glint * rough;
         strength = saturate(strength * (1.0f + 0.9f * glint * rough));
 
         float rlum = luma(refl);
-        refl = mix(float3(rlum), refl, 0.80f) * mix(0.85f, 1.0f, glint);   // giảm bão hoà + hơi tối, đèn sáng vẫn lấp lánh
-        strength *= 1.0f - 0.35f * (1.0f - glint) * roadW;                 // vùng không có nguồn sáng: phản chiếu mờ nhạt hơn
+        float3 reflRoad = mix(float3(rlum), refl, 0.80f) * mix(0.85f, 1.0f, glint);   // giảm bão hoà + hơi tối, đèn sáng vẫn lấp lánh
+        refl = mix(refl, reflRoad, saturate(rough));                                  // chỉ áp cho nhựa đường sần; vũng nước và xe giữ nguyên màu
+        strength *= 1.0f - 0.35f * (1.0f - glint) * rough;                 // vùng không có nguồn sáng: phản chiếu mờ nhạt hơn
         dst.write(float4(mix(wetBase, refl, strength), base.a), gid);
     }
 
@@ -719,6 +744,14 @@ static NSString *ssrShaderSource(void) {
 
         float4 base = src.sample(smp, uv, level(0.0f));
 
+        // giọt mưa chỉ bám 2 bên màn hình, giữa màn hình giữ nguyên trong và nét
+        float edge = 1.0f;
+        if (p.dropEdge > 0.01f) {
+            float ex = fabs(uv.x - 0.5f) * 2.0f;
+            edge = smoothstep(p.dropEdge, min(p.dropEdge + 0.42f, 0.99f), ex);
+            if (edge < 0.01f) { dst.write(float4(destreakRain(src, uv, size, base.rgb, p), base.a), gid); return; }
+        }
+
         // độ sáng toàn cảnh: nắng gắt -> ẩn giọt mưa; mưa/hoàng hôn/đêm -> hiện rõ
         float gl = 0.0f;
         for (int i = 0; i < 3; ++i) {
@@ -728,7 +761,7 @@ static NSString *ssrShaderSource(void) {
             }
         }
         gl /= 9.0f;
-        float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.55f, 0.85f, gl));
+        float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.55f, 0.85f, gl)) * edge;
         if (vis < 0.01f) { dst.write(float4(destreakRain(src, uv, size, base.rgb, p), base.a), gid); return; }
         float night = 1.0f - smoothstep(0.20f, 0.60f, gl);
 
@@ -987,6 +1020,7 @@ static int   gRainMode = SSR_RAIN_MODE;        // 0 auto, 1 bật, 2 tắt
 static volatile BOOL gAutoRaining;
 static float gThrE = SSR_AUTO_E, gThrT = SSR_AUTO_T;
 static float gDropDensity = SSR_DROP_DENSITY;
+static float gDropEdge = SSR_DROP_EDGE;
 static float gDestreak = SSR_DESTREAK;
 static NSDate *gIniDate;
 static BOOL  gFlashOn = (SSR_LIGHTNING != 0);
@@ -1017,6 +1051,8 @@ static void ssrReloadConfig(void) {
             gThrE = [[l substringFromIndex:7] floatValue];
         } else if ([l hasPrefix:@"auto_t="]) {
             gThrT = [[l substringFromIndex:7] floatValue];
+        } else if ([l hasPrefix:@"edge="]) {
+            gDropEdge = MAX(0.0f, MIN(0.9f, [[l substringFromIndex:5] floatValue]));
         } else if ([l hasPrefix:@"density="]) {
             float v = [[l substringFromIndex:8] floatValue];
             gDropDensity = MAX(0.0f, MIN(3.0f, v));
@@ -1287,6 +1323,8 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.flashAmt      = ssrFlash();
     prm.destreak      = gDestreak;
     prm.destreakR     = SSR_DESTREAK_RADIUS;
+    prm.sparkle       = SSR_SPARKLE;
+    prm.dropEdge      = gDropEdge;
     prm.maxLod        = (float)MIN((NSUInteger)7, gScratch.mipmapLevelCount - 1);
 
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];

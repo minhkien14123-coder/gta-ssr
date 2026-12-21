@@ -971,8 +971,7 @@ static id<MTLComputePipelineState> makePSO(id<MTLLibrary> lib, NSString *name) {
     NSError *err = nil;
     id<MTLComputePipelineState> pso = [gDev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) {
-        SSRLog(@"LỖI tạo MTLComputePipelineState \"%@\": %@ (code %ld)
-%@",
+        SSRLog(@"LỖI tạo MTLComputePipelineState \"%@\": %@ (code %ld)\n%@",
                name, err.localizedDescription, (long)err.code, err.userInfo);
         return nil;
     }
@@ -989,8 +988,7 @@ static BOOL buildPipeline(void) {
     NSError *err = nil;
     id<MTLLibrary> lib = [gDev newLibraryWithSource:ssrShaderSource() options:opt error:&err];
     if (!lib) {
-        SSRLog(@"LỖI biên dịch MTLLibrary: %@ (code %ld)
-%@",
+        SSRLog(@"LỖI biên dịch MTLLibrary: %@ (code %ld)\n%@",
                err.localizedDescription, (long)err.code, err.userInfo);
         return NO;
     }

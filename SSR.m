@@ -333,21 +333,13 @@ static NSString *ssrShaderSource(void) {
         float distFadeN = 1.0f - smoothstep(18.0f, 70.0f, L0);
         float3 Nr = N;
         if (roadW > 0.01f) {
-            uint xl = (gid.x > 0u) ? gid.x - 1u : 0u;
-            uint xr = min(gid.x + 1u, W - 1u);
-            uint yu = (gid.y > 0u) ? gid.y - 1u : 0u;
-            uint yd = min(gid.y + 1u, H - 1u);
-            float gx = luma(src.read(uint2(xr, gid.y)).rgb) - luma(src.read(uint2(xl, gid.y)).rgb);
-            float gy = luma(src.read(uint2(gid.x, yd)).rgb) - luma(src.read(uint2(gid.x, yu)).rgb);
-            float2 gradTex = float2(gx, gy);
-
             float2 fp = wp * 14.0f;
             float eps = 0.05f;
             float h0 = fbm(fp, 4);
             float2 gradN = float2(fbm(fp + float2(eps, 0.0f), 4) - h0,
                                   fbm(fp + float2(0.0f, eps), 4) - h0) / eps;
-            float2 g = gradTex * 3.0f + gradN * 0.35f;
-            float amp = p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW;
+            float2 g = gradN * 0.35f;
+            float amp = min(p.roadRough * 0.6f * rough * distFadeN + 0.03f * puddle * roadW, 0.04f);
 
             float3 upv = (fabs(N.z) < 0.9f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
             float3 T = normalize(cross(upv, N));
@@ -576,7 +568,7 @@ static NSString *ssrShaderSource(void) {
 
         float4 base = src.sample(smp, uv, level(0.0f));
 
-        // độ sáng toàn cảnh: nắng gắt -> ẩn giọt mưa; mưa/hoàng hôn/đêm -> hiện rõ
+        // độ sáng toàn cảnh: chỉ dùng để chỉnh độ sáng điểm highlight (giọt mưa luôn hiện)
         float gl = 0.0f;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) {
@@ -585,7 +577,7 @@ static NSString *ssrShaderSource(void) {
             }
         }
         gl /= 9.0f;
-        float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.45f, 0.70f, gl));
+        float vis = p.dropStrength * saturate(p.rain);
         if (vis < 0.01f) { dst.write(base, gid); return; }
         float night = 1.0f - smoothstep(0.20f, 0.60f, gl);
 

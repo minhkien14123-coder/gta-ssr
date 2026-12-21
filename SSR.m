@@ -41,7 +41,7 @@
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
-#define SSR_RAIN_AMOUNT       1.0f     // 0..1 lượng mưa trên kính
+#define SSR_RAIN_AMOUNT       0.0f     // mặc định 0..1 lượng mưa trên kính (đổi lúc chơi bằng Documents/ssr.ini: rain=1)
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
 // ======================================================================
 
@@ -850,6 +850,23 @@ static id<MTLTexture> makeScratch(MTLPixelFormat cf, NSUInteger w, NSUInteger h,
     return [gDev newTextureWithDescriptor:td];
 }
 
+static float gRainAmt = SSR_RAIN_AMOUNT;
+
+// Đọc Documents/ssr.ini (mỗi ~2 giây) để bật/tắt mưa trên kính lúc đang chơi: dòng "rain=1" hoặc "rain=0" (0..1).
+static void ssrReloadConfig(void) {
+    NSString *dir = [logPath() stringByDeletingLastPathComponent];
+    NSString *t = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ssr.ini"]
+                                            encoding:NSUTF8StringEncoding error:nil];
+    if (!t) return;
+    for (NSString *line in [t componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *l = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([l hasPrefix:@"rain="]) {
+            float v = [[l substringFromIndex:5] floatValue];
+            gRainAmt = MAX(0.0f, MIN(1.0f, v));
+        }
+    }
+}
+
 static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (!gPSO || !cb || !drawable) return;
 #if SSR_DEBUG_BYPASS
@@ -867,6 +884,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     os_unfair_lock_unlock(&gLock);
 
     gFrame++;
+    if ((gFrame % 120) == 1) ssrReloadConfig();
     if ((gFrame % 60) == 1) {
         NSProcessInfo *pi = NSProcessInfo.processInfo;
         NSProcessInfoThermalState ts = pi.thermalState;
@@ -939,7 +957,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         if (!gScratch) { SSRLog(@"LỖI: không tạo được scratch texture"); return; }
     }
 
-    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && !gLite;
+    BOOL useDrops = (SSR_DROPS_ENABLED != 0) && gPSODrops && !gLite && (gRainAmt > 0.01f);
     id<MTLTexture> mid = nil;
     if (useDrops) {
         if (!gScratch2 || gScratch2.width != color.width || gScratch2.height != color.height ||
@@ -980,7 +998,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.carMaxN      = SSR_CAR_MAX_N;
     prm.frameIndex   = gFrame;
     prm.time         = (float)fmod(CACurrentMediaTime(), 7200.0);
-    prm.rain         = SSR_RAIN_AMOUNT;
+    prm.rain         = gRainAmt;
     prm.roadRough    = SSR_ROAD_ROUGH;
     prm.puddleAmount = SSR_PUDDLE_AMOUNT;
     prm.wetDark      = SSR_WET_DARKEN;

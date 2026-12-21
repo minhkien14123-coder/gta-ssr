@@ -1166,20 +1166,27 @@ static void ssrProbeConsume(uint32_t idx) {
     eL += (Lm - eL) * 0.05f;
     BOOL canEnable = (now - startT) > 6.0 && now > blockUntil;
 
-    // Hai luật: dò vệt mưa sáng và biến đổi theo thời gian; ngưỡng thấp hơn để nhận được cả mưa nhẹ và mưa giông;
-    // mưa yếu = E vừa nhưng nhấp nháy mạnh. Trời quang E chỉ ~0.003-0.008, màn hình tĩnh (menu) thì T = 0.
-    BOOL rainy = ((eE > gThrE * 1.00f) && (eT > 0.12f)) || ((eE > gThrE * 1.25f) && (eT > gThrT));
-    // Vào mưa: xác nhận trong 2 giây sau warm-up. Đang mưa: dùng ngưỡng giữ thấp hơn để tránh tắt nhầm,
-    // để lúc đứng yên không bị tắt nhầm); trời quang thường E<~0.0075, menu tĩnh T=0.
-    BOOL enter = rainy && canEnable;
-    BOOL hold  = (eE > gThrE * 0.78f) && (eT > 0.08f);
-    BOOL score = gAutoRaining ? (enter || hold) : enter;
+    // Ngưỡng nền tự học chậm khi cảnh ổn định và đang ở trạng thái khô.
+    // Không học trong lúc camera/cảnh đang biến động để tránh coi chuyển động là nền trời quang.
+    static float dryBaseE = 0.0060f;
+    if (!gAutoRaining && eT < 0.075f && fabsf(Lm - eL) < 0.025f) {
+        dryBaseE += (eE - dryBaseE) * 0.008f;
+        dryBaseE = MIN(0.012f, MAX(0.0035f, dryBaseE));
+    }
+    float enterE = MAX(gThrE, dryBaseE + 0.0025f);
+    float holdE  = MAX(0.0065f, dryBaseE + 0.0010f);
+
+    // Bật: cần cả dấu hiệu vệt sáng và biến đổi theo thời gian; ngưỡng có thích nghi theo nền khô.
+    // Giữ: ngưỡng thấp hơn để mưa nhẹ/đứng camera không làm hiệu ứng tắt bật liên tục.
+    BOOL enter = (eE > enterE && eT > MAX(0.055f, gThrT * 0.30f)) && canEnable;
+    BOOL hold  = (eE > holdE && eT > 0.035f);
+    BOOL score = gAutoRaining ? hold : enter;
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
     if (!gAutoRaining && score && (now - since) > 2.0) gAutoRaining = YES;
-    else if (gAutoRaining && !score && (now - lastTrue) > 7.0) gAutoRaining = NO;   // tạnh ~7s -> bắt đầu chảy nước
+    else if (gAutoRaining && !score && (now - lastTrue) > 2.5) gAutoRaining = NO;   // xác nhận tạnh nhanh; sau đó giữ 4.5s rồi mới chảy
     if (now - lastLog > 2.0) {
         lastLog = now;
-        SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f (ngưỡng E>%.3f T>%.2f) chờ=%d chặn=%d => %@", eE, eT, Lm, gThrE, gThrT,
+        SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f base=%.4f enterE=%.4f holdE=%.4f chờ=%d chặn=%d => %@", eE, eT, Lm, dryBaseE, enterE, holdE,
                (now - startT) <= 6.0, now <= blockUntil, gAutoRaining ? @"ĐANG MƯA" : @"không mưa");
     }
 }
@@ -1267,7 +1274,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
             gRainAmt = MIN(1.0f, gRainAmt + dt / 1.0f);
             gDrain   = MAX(0.0f, gDrain - dt / 1.0f);
         } else if (gRainAmt > 0.001f) {
-            // vừa tạnh: giữ nguyên các giọt 4.5 giây, sau đó mới cho chúng trượt chậm xuống
+            // vừa tạnh đã được xác nhận: giữ nguyên các giọt 4.5 giây, sau đó mới cho chúng trượt chậm xuống
             if (dryHoldRemaining > 0.0f) {
                 dryHoldRemaining = MAX(0.0f, dryHoldRemaining - dt);
                 gDrain = 0.0f;

@@ -29,7 +29,7 @@
 #define SSR_MAX_DISTANCE      60.0f    // quãng đường ray tối đa (view-space)
 #define SSR_FADE_DISTANCE     30.0f    // bắt đầu mờ dần theo khoảng cách
 #define SSR_THICKNESS         0.12f    // độ dày giả định của vật thể
-#define SSR_INTENSITY         2.2f     // độ mạnh phản chiếu
+#define SSR_INTENSITY         1.6f     // độ mạnh phản chiếu
 #define SSR_F0                0.06f    // độ phản xạ cơ bản (Fresnel)
 #define SSR_CAR_MIN_N         0.05f    // N.y nhỏ nhất của bề mặt cong thân xe
 #define SSR_CAR_MAX_N         0.75f    // N.y lớn nhất của bề mặt cong thân xe (trên mức này là mặt đường phẳng)
@@ -394,8 +394,9 @@ static NSString *ssrShaderSource(void) {
         float surfFade = 1.0f - smoothstep(p.maxDistance, p.maxDistance * 2.5f, L0);
         float cosT = saturate(dot(Nr, -V));
         float F = p.f0 + (1.0f - p.f0) * pow(1.0f - cosT, 5.0f);
-        F += paintW * 0.08f;                                   // clearcoat sơn xe
-        float surfW = roadW * mix(1.0f, 1.5f, puddle) + paintW * 0.9f;
+        F += paintW * 0.04f;                                   // clearcoat sơn xe
+        float steepK = mix(0.5f, 1.0f, smoothstep(0.20f, 0.30f, ny));
+        float surfW = roadW * mix(1.0f, 1.3f, puddle) + paintW * 0.9f * steepK;
         if (F * p.intensity * surfW * dirFade * surfFade < 0.002f) return;
 
         float jitter = fract(52.9829189f * fract(dot(float2(gid) + float(p.frameIndex % 64u) * 5.588238f,
@@ -449,8 +450,8 @@ static NSString *ssrShaderSource(void) {
 
             float2 hp = hitUV * size;
             float rad = clamp(hitT * 0.12f, 0.0f, 6.0f);
-            rad *= mix(0.9f, 0.2f, puddle * roadW);            // vũng nước: nét như gương
-            rad *= mix(1.0f, 0.3f, saturate(paintW));          // sơn xe: bóng mượt
+            rad *= mix(0.9f, 0.5f, puddle * roadW);            // vũng nước: mềm, bớt như gương
+            rad *= mix(1.0f, 0.85f, saturate(paintW));         // sơn xe: mờ mềm như sơn thật
             float2 maxC = size - float2(1.0f);
             float3 acc = src.read(uint2(clamp(hp, float2(0.0f), maxC))).rgb;
             float wsum = 1.0f;

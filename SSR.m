@@ -308,7 +308,8 @@ static NSString *ssrShaderSource(void) {
         float qEps = 2.0e-4f * L0 + 1.0e-4f;
         bool stairX = (min(dzxR, dzxL) < qEps) && (max(dzxR, dzxL) > 8.0f * qEps);
         bool stairY = (min(dzyD, dzyU) < qEps) && (max(dzyD, dzyU) > 8.0f * qEps);
-        if (stairX || stairY) {
+        bool scaled = (fabs(dsz.x - size.x) > 0.5f) || (fabs(dsz.y - size.y) > 0.5f);
+        if (stairX || stairY || scaled) {
             float2 d4 = dt * 4.0f;
             float3 Pr4 = posAt(depth, uvD + float2(d4.x, 0.0f), p);
             float3 Pl4 = posAt(depth, uvD - float2(d4.x, 0.0f), p);
@@ -321,7 +322,7 @@ static NSString *ssrShaderSource(void) {
             if (wideOK) {
                 dx = Pr4 - Pl4;
                 dy = Pd4 - Pu4;
-            } else {
+            } else if (!scaled) {
                 return;
             }
         }

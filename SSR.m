@@ -38,7 +38,7 @@
 // ---- chống gương: độ nhám + trần phản xạ ----
 #define SSR_SPARKLE           0.8f     // hạt lấp lánh trắng trên nhựa ướt (0 = tắt, 1.2 = nhiều). Giống ảnh mẫu: đường sần, nhiều đốm sáng
 #define SSR_ROAD_MAX_REFL     0.26f   // TRẦN độ phản xạ của mặt đường ẩm (0..1). Càng thấp càng ít giống gương
-#define SSR_PUDDLE_MAX_REFL   0.72f   // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
+#define SSR_PUDDLE_MAX_REFL   0.82f   // TRẦN độ phản xạ trong vũng nước (cũ là 0.80 => gần như gương)
 #define SSR_BLUR_BASE         2.6f     // độ mờ phản chiếu cơ bản (nhân với 0.002 * chiều cao màn hình = pixel)
 #define SSR_BLUR_DIST         0.20f    // mờ thêm theo khoảng cách ray (vật càng xa mặt đường càng mờ)
 #define SSR_STREAK            3.6f     // kéo dài phản chiếu theo chiều dọc màn hình (đèn thành vệt như đường ướt thật); 1 = tắt
@@ -485,7 +485,7 @@ static NSString *ssrShaderSource(void) {
         float surfFade = 1.0f - smoothstep(p.maxDistance, p.maxDistance * 2.5f, L0);
         float cosT = saturate(dot(Nr, -V));
         float F = p.f0 + (1.0f - p.f0) * pow(1.0f - cosT, 5.0f);
-        F += paintW * 0.04f;                                   // clearcoat sơn xe
+        F += paintW * 0.055f;                                  // clearcoat sơn xe rõ hơn một chút
         float steepK = mix(0.5f, 1.0f, smoothstep(0.20f, 0.30f, ny));
         float surfW = roadW * mix(1.0f, 1.3f, puddle) + paintW * 0.9f * steepK;
         if (F * p.intensity * surfW * dirFade * surfFade < 0.002f) return;
@@ -532,7 +532,7 @@ static NSString *ssrShaderSource(void) {
         float strength = 0.0f;
         float roadCap = mix(p.roadMaxRefl, 0.60f, p.sharp);
         float puddleCap = mix(p.puddleMaxRefl, 0.88f, p.sharp);
-        float paintCap = mix(0.28f, 0.55f, p.sharp);
+        float paintCap = mix(0.32f, 0.70f, p.sharp);   // tăng lượng phản chiếu trên clearcoat để màu môi trường hiện rõ hơn trên sơn xe
         float maxStr = mix(mix(roadCap, puddleCap, puddle * roadW), paintCap, saturate(paintW));
         float fineN = fbm(wp * 2.3f + float2(11.7f, 4.3f), 3);
         float damp = mix(mix(0.30f, 0.80f, p.sharp), 1.0f, smoothstep(0.30f, 0.70f, 0.6f * lowN + 0.4f * fineN));   // loang lổ: chỗ ẩm nhiều / ít
@@ -540,27 +540,31 @@ static NSString *ssrShaderSource(void) {
         float roadK = mix(1.0f, mix(0.5f, 0.95f, p.sharp), saturate(roadW * (1.0f - puddle)));   // chỉ giảm phản xạ trên đường khô-ẩm; vũng và sơn xe giữ nguyên
         float baseStr = min(saturate(F * p.intensity * surfW * roadK * mix(1.0f, damp, roadW)), maxStr) * dirFade * surfFade;
 
-        float nearK = 0.0f;   // vật phản chiếu ở gần mặt đường (xe, cột, người): mạnh và nét hơn, cảnh xa vẫn mờ
+        float nearK = 0.0f;   // vật gần trên phần nhựa ẩm thường: tăng độ rõ phản chiếu
+        float puddleNearK = 0.0f; // vật gần trong vũng: giữ màu xe và làm bóng xe rõ hơn, cảnh xa vẫn mờ
         if (hit) {
-            nearK = (1.0f - smoothstep(8.0f, mix(32.0f, 70.0f, p.sharp), hitT)) * saturate(roadW) * (1.0f - puddle);   // xe, cây, cột gần: phản chiếu rõ như vũng nước
+            float objectNear = 1.0f - smoothstep(8.0f, mix(32.0f, 70.0f, p.sharp), hitT);
+            nearK = objectNear * saturate(roadW) * (1.0f - puddle);   // vật gần trên nhựa ẩm
+            puddleNearK = objectNear * saturate(roadW) * puddle;      // xe gần phản chiếu rõ trong vũng nước
             float2 e2 = min(hitUV, float2(1.0f) - hitUV);
             float edgeFade = smoothstep(0.0f, 0.10f, min(e2.x, e2.y));
             float distFade = 1.0f - smoothstep(p.fadeDistance, p.maxDistance, hitT * mix(1.0f, 0.6f, p.sharp));
             float dampN = mix(damp, 1.0f, nearK);
             float roadKN = mix(roadK, 1.0f, nearK);
-            float capN = mix(maxStr, puddleCap, nearK);
+            float capN = mix(maxStr, puddleCap, max(nearK, puddleNearK));
             float baseN = min(saturate(F * p.intensity * surfW * roadKN * mix(1.0f, dampN, roadW)), capN) * dirFade * surfFade;
+            baseN *= mix(1.0f, 1.18f, puddleNearK); // nhấn nhẹ phản chiếu xe trong vũng
             strength = baseN * edgeFade * distFade;
             if (strength <= 0.002f) return;
 
             // bán kính mờ (pixel): nền + theo khoảng cách + theo độ nhám hạt nhựa
             float pk = saturate(paintW);                        // xe giữ độ nét như bản gốc (1.5 / 0.12), đường dùng độ mờ mới
             float rr = (mix(p.blurBase, 1.5f, pk) + mix(p.blurDist, 0.12f, pk) * hitT) * size.y * 0.002f;
-            rr *= mix(1.0f, 0.30f, puddle * roadW);            // vũng nước: phản chiếu khá nét như ảnh mẫu, đường vẫn mờ
+            rr *= mix(1.0f, 0.14f, puddle * roadW);            // vũng nước: bóng xe rõ và ít nhòe hơn
             rr *= mix(1.0f, 0.30f, nearK);                     // bóng xe/vật gần trên đường: nét như vũng nước
-            rr *= mix(1.0f, 0.60f, saturate(paintW));          // sơn xe: nét hơn đường
+            rr *= mix(1.0f, 0.38f, saturate(paintW));          // sơn xe: giảm blur mạnh hơn, giữ chi tiết màu sơn và phản chiếu
             rr *= 1.0f + 0.6f * rough * (1.0f - nearK) * p.roadRough;   // nhựa sần: tán xạ rộng hơn (vật gần thì không)
-            rr *= mix(1.0f, 0.22f, p.sharp);                  // sau mưa: phản chiếu xe/đường nét
+            rr *= mix(1.0f, 0.16f, p.sharp);                  // sau mưa: phản chiếu xe/đường nét hơn
             rr = clamp(rr, 1.0f, 56.0f);
             float stretch = 1.0f + (p.streak - 1.0f) * roadW * (1.0f - 0.85f * puddle) * (1.0f - 0.85f * nearK) * (1.0f - 0.85f * p.sharp);
             refl = gatherRefl(src, hitUV, rr, stretch, jitter, p);
@@ -989,7 +993,7 @@ static BOOL buildPipeline(void) {
                                              options:MTLResourceStorageModeShared];
         if (!gProbeBuf[0] || !gProbeBuf[1] || !gProbeBuf[2]) gPSOProbe = nil;
     }
-    if (!gPSOProbe) SSRLog(@"dò mưa tự động không khả dụng: chế độ TỰ ĐỘNG sẽ luôn bật mưa");
+    if (!gPSOProbe) SSRLog(@"dò mưa tự động không khả dụng: chế độ TỰ ĐỘNG sẽ giữ KÍNH KHÔ để tránh nhận nhầm");
     return YES;
 }
 
@@ -1160,18 +1164,18 @@ static void ssrProbeConsume(uint32_t idx) {
     if (startT == 0.0) { startT = now; eL = Lm; }
     if (fabsf(Lm - eL) > 0.08f) blockUntil = now + 3.0;   // chỉ chặn khi đổi cảnh thật sự (log: vào game nhảy 0.2-0.4, camera đi lại chỉ ~0.03)
     eL += (Lm - eL) * 0.05f;
-    BOOL canEnable = (now - startT) > 30.0 && now > blockUntil;
+    BOOL canEnable = (now - startT) > 35.0 && now > blockUntil;
 
     // Hai luật (theo số đo trong log): mưa rõ = nhiều vệt sáng (E cao) và có nhấp nháy nhẹ (camera đứng yên T chỉ ~0.15-0.3);
     // mưa yếu = E vừa nhưng nhấp nháy mạnh. Trời quang E chỉ ~0.003-0.008, màn hình tĩnh (menu) thì T = 0.
-    BOOL rainy = ((eE > gThrE * 1.35f) && (eT > 0.10f)) || ((eE > gThrE) && (eT > gThrT));
+    BOOL rainy = ((eE > gThrE * 1.50f) && (eT > 0.18f)) || ((eE > gThrE * 1.10f) && (eT > gThrT));
     // Vào mưa: luật chặt (rainy + hết thời gian chờ/chặn). Đang mưa: chỉ cần còn vệt sáng + còn chuyển động (nới hơn,
     // để lúc đứng yên không bị tắt nhầm); trời quang E<~0.0075, menu tĩnh T=0.
     BOOL enter = rainy && canEnable;
-    BOOL hold  = (eE > gThrE * 0.85f) && (eT > 0.06f);
+    BOOL hold  = (eE > gThrE * 1.05f) && (eT > 0.12f);
     BOOL score = gAutoRaining ? (enter || hold) : enter;
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
-    if (!gAutoRaining && score && (now - since) > 2.5) gAutoRaining = YES;
+    if (!gAutoRaining && score && (now - since) > 4.0) gAutoRaining = YES;
     else if (gAutoRaining && !score && (now - lastTrue) > 3.5) gAutoRaining = NO;   // tạnh ~3.5s -> bắt đầu chảy nước
     if (now - lastLog > 2.0) {
         lastLog = now;
@@ -1254,7 +1258,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         float dt = lastT > 0.0 ? (float)fmin(0.2, nowT - lastT) : 0.016f;
         lastT = nowT;
         BOOL wantRain = (gRainMode == 1) ? YES : (gRainMode == 2) ? NO
-                      : ((gPSOProbe == nil || gAutoRaining) ? YES : NO);
+                      : ((gPSOProbe != nil) && gAutoRaining); // AUTO: chỉ bật khi bộ dò đã xác nhận mưa; probe lỗi thì mặc định KHÔ
         static float dryHoldRemaining = 0.0f;
         if (wantRain) {
             dryHoldRemaining = SSR_DRAIN_HOLD;

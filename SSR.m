@@ -64,7 +64,7 @@
 #define SSR_DRAIN_TIME        4.5f     // thời gian giọt chảy hết sau khi bắt đầu trượt
 #define SSR_DRAIN_HOLD        4.5f     // giữ giọt đứng yên 4.5 giây sau khi tạnh mưa
 #define SSR_SHARP             1.0f     // độ nét phản chiếu sau mưa (0 = như cũ/mờ, 1 = nét tối đa). ssr.ini: sharp=0.7
-#define SSR_LIGHTNING         1        // bật chớp ngẫu nhiên khi bộ dò xác nhận mưa; ssr.ini flash=0 để tắt
+#define SSR_LIGHTNING         0        // bật chớp ngẫu nhiên khi bộ dò xác nhận mưa; ssr.ini flash=0 để tắt
 // AUTO là nhận dạng dấu hiệu mưa qua hình ảnh game (không đọc được API thời tiết nội bộ của game).
 // Có thể ép thủ công trong Documents/ssr.ini: rain=1, flash=1, density=2.0, drain=4.5
 // ======================================================================
@@ -1080,7 +1080,7 @@ static float gSharp = SSR_SHARP;               // 0..1: độ nét phản chiế
 static float gSharpMax = SSR_SHARP;
 static float gDestreak = SSR_DESTREAK;
 static NSDate *gIniDate;
-static BOOL  gFlashOn = (SSR_LIGHTNING != 0);
+static BOOL  gFlashOn = NO; // flash désactivé par défaut
 static double gNextFlash = 0.0;
 static double gFlashStart = -100.0;
 
@@ -1122,7 +1122,7 @@ static void ssrReloadConfig(void) {
         } else if ([l hasPrefix:@"drops="]) {
             gDropsUser = ([[l substringFromIndex:6] floatValue] > 0.5f);
         } else if ([l hasPrefix:@"flash="]) {
-            gFlashOn = ([[l substringFromIndex:6] floatValue] > 0.5f);
+            gFlashOn = NO; // bỏ qua flash=1 trong ssr.ini: tắt chớp hoàn toàn
         }
     }
 }
@@ -1185,16 +1185,16 @@ static void ssrProbeConsume(uint32_t idx) {
         dryBaseE = MIN(0.012f, MAX(0.0035f, dryBaseE));
     }
     float enterE = MAX(gThrE * 0.88f, dryBaseE + 0.0018f);
-    float holdE  = MAX(0.0058f, dryBaseE + 0.0007f);
+    float holdE  = MAX(0.0070f, dryBaseE + 0.0012f);
 
     // Bật: cần cả dấu hiệu vệt sáng và biến đổi theo thời gian; ngưỡng có thích nghi theo nền khô.
     // Giữ: ngưỡng thấp hơn để mưa nhẹ/đứng camera không làm hiệu ứng tắt bật liên tục.
     BOOL enter = (eE > enterE && eT > MAX(0.040f, gThrT * 0.24f)) && canEnable;
-    BOOL hold  = (eE > holdE && eT > 0.026f);
+    BOOL hold  = (eE > holdE && eT > 0.045f);
     BOOL score = gAutoRaining ? hold : enter;
     if (score) { if (since == 0.0) since = now; lastTrue = now; } else since = 0.0;
     if (!gAutoRaining && score && (now - since) > 1.4) gAutoRaining = YES;
-    else if (gAutoRaining && !score && (now - lastTrue) > 2.5) gAutoRaining = NO;   // xác nhận tạnh nhanh; sau đó giữ 4.5s rồi mới chảy
+    else if (gAutoRaining && !score && (now - lastTrue) > 1.2) gAutoRaining = NO;   // xác nhận tạnh nhanh hơn khi chuyển sang nhiều mây; giữ 4.5s rồi mới chảy
     if (now - lastLog > 2.0) {
         lastLog = now;
         SSRLog(@"auto mưa: E=%.4f T=%.2f L=%.3f base=%.4f enterE=%.4f holdE=%.4f chờ=%d chặn=%d => %@", eE, eT, Lm, dryBaseE, enterE, holdE,

@@ -1,0 +1,20 @@
+name: Build SSR.dylib
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -miphoneos-version-min=13.0 -fobjc-arc -O2 -dynamiclib \
+            -install_name @rpath/SSR.dylib \
+            -framework Foundation -framework UIKit -framework Metal -framework QuartzCore \
+            SSR.m -o SSR.dylib
+          codesign -f -s - SSR.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSR.dylib
+          path: SSR.dylib

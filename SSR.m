@@ -1444,13 +1444,25 @@ static void ssrPollWeather(void) {
             if (now < nextSearch) return;
             nextSearch = now + 10.0;
             NSString *home = NSHomeDirectory();
-            for (NSString *rel in [fm enumeratorAtPath:home]) {
+            static int tries;
+            BOOL report = (++tries == 3);   // sau ~20s vẫn chưa thấy thì ghi chẩn đoán 1 lần
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:home];
+            for (NSString *rel in en) {
+                if (report && [rel.lastPathComponent isEqualToString:@"Screen_Effect.dll"])
+                    SSRLog(@"chẩn đoán: thấy script tại %@/%@", home, rel);
+                if (report && [en.fileAttributes.fileType isEqualToString:NSFileTypeSymbolicLink])
+                    SSRLog(@"chẩn đoán: liên kết %@ -> %@", rel,
+                           [fm destinationOfSymbolicLinkAtPath:[home stringByAppendingPathComponent:rel] error:nil]);
                 if (![rel.lastPathComponent isEqualToString:@"ssr_weather.txt"]) continue;
+                if (report) SSRLog(@"chẩn đoán: có %@/%@ (nếu vẫn chưa kết nối thì file không được cập nhật)", home, rel);
                 NSString *full = [home stringByAppendingPathComponent:rel];
                 NSDate *md = [[fm attributesOfItemAtPath:full error:nil] fileModificationDate];
                 if (md && [md compare:start] == NSOrderedDescending) { path = full; break; }
             }
-            if (!path) return;
+            if (!path) {
+                if (report) SSRLog(@"chẩn đoán: chưa có ssr_weather.txt mới trong %@", home);
+                return;
+            }
             SSRLog(@"đã thấy file thời tiết: %@", path);
         }
         NSString *t = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];

@@ -19,6 +19,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#import <dlfcn.h>
 #include <stdarg.h>
 #include <math.h>
 #include <unistd.h>
@@ -60,7 +61,7 @@
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
 #define SSR_DROPS_ENABLED     0        // giọt mưa bám màn hình: TẮT
-#define SSR_RAIN_MODE         2        // 2 = tắt hẳn phần dò mưa
+#define SSR_RAIN_MODE         0        // 0 = dò mưa tự động (RainFX dùng kết quả này)
 #define SSR_AUTO_E            0.0085f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
 #define SSR_AUTO_T            0.20f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
 #define SSR_AUTO_ENTER_MIN    0.0230f   // E tối thiểu để bắt đầu coi là mưa
@@ -1765,11 +1766,21 @@ static void my_presentAfter(id self, SEL _c, id d, CFTimeInterval t) {
 }
 
 static void (*orig_commit)(id, SEL);
+// ENB.dylib (nếu có) thấy ký hiệu này sẽ để SSR gọi nó, nhờ vậy ENB luôn chạy SAU SSR
+__attribute__((visibility("default"), used)) int SSRCallsENB = 1;
+typedef void (*ENBEncodeFn)(id<MTLCommandBuffer>, id<CAMetalDrawable>);
+__attribute__((visibility("default"), used))
+void SSRRainState(float *amount, float *drain) { *amount = gRainAmt; *drain = gDrain; }
+
 static void my_commit(id self, SEL _c) {
     id d = objc_getAssociatedObject(self, &kDrawKey);
     if (d) {
         objc_setAssociatedObject(self, &kDrawKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         ssrEncode((id<MTLCommandBuffer>)self, (id<CAMetalDrawable>)d);
+        ENBEncodeFn enbFn = (ENBEncodeFn)dlsym(RTLD_DEFAULT, "ENBEncode");
+        if (enbFn) enbFn((id<MTLCommandBuffer>)self, (id<CAMetalDrawable>)d);
+        ENBEncodeFn rainFn = (ENBEncodeFn)dlsym(RTLD_DEFAULT, "RainFXEncode");
+        if (rainFn) rainFn((id<MTLCommandBuffer>)self, (id<CAMetalDrawable>)d);
     }
     orig_commit(self, _c);
 }

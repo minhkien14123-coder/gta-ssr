@@ -59,10 +59,12 @@
 #define SSR_AA                0.35f     // khử răng cưa viền vật thể/xe (0 = tắt, 1 = mạnh). Chỉ làm mịn tại biên độ sâu nên không nhòe HUD. ssr.ini: aa=0.6
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
-#define SSR_DROPS_ENABLED     1        // giọt mưa bám MÀN HÌNH: 1 = bật pass ssr_drops, tự động bằng bộ dò mưa trong hình
-#define SSR_RAIN_MODE         0        // 0 = tự động theo thời tiết (không còn nút bật/tắt)
+#define SSR_DROPS_ENABLED     0        // giọt mưa bám màn hình: TẮT
+#define SSR_RAIN_MODE         2        // 2 = tắt hẳn phần dò mưa
 #define SSR_AUTO_E            0.0085f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
 #define SSR_AUTO_T            0.20f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
+#define SSR_AUTO_ENTER_MIN    0.0230f   // E tối thiểu để bắt đầu coi là mưa
+#define SSR_AUTO_HOLD_MIN     0.0215f   // E xuống dưới mức này = tạnh. Giọt còn đọng mãi => tăng; đang mưa mà giọt cứ chảy => giảm
 #define SSR_PROBE_W           96u      // lưới dò mưa (phải khớp với kernel ssr_probe)
 #define SSR_PROBE_H           54u
 #define SSR_DROP_STRENGTH     1.0f     // độ mạnh khúc xạ giọt nước
@@ -588,7 +590,7 @@ static NSString *ssrShaderSource(void) {
             float cell = L0 * 2.0f * p.tanHalfFovY / min(size.y, dsz.y) * 14.0f / max(fabs(dot(N, V)), 0.15f);
             float noiseFade = 1.0f - smoothstep(0.35f, 0.90f, cell);
             float2 g = gradTex * 3.0f + gradN * 0.35f * noiseFade;
-            float amp = min(p.roadRough * 0.72f * rough * distFadeN, 0.060f)
+            float amp = min(p.roadRough * 0.72f * rough * distFadeN, 0.038f)
                       + min(0.035f * puddle * roadW, 0.007f);
             amp *= mix(1.0f, 0.30f, sh);   // sau mưa: mặt đường láng hơn => phản chiếu rõ
 
@@ -690,7 +692,7 @@ static NSString *ssrShaderSource(void) {
             float distFade = 1.0f - smoothstep(p.fadeDistance, p.maxDistance, hitT * mix(1.0f, 0.6f, sh));
             float dampN = mix(damp, 1.0f, nearK);
             float roadKN = mix(roadK, 1.0f, nearK);
-            float capN = mix(maxStr, puddleCap, max(nearK * 0.20f, puddleNearK));
+            float capN = mix(maxStr, puddleCap, max(nearK * 0.45f, puddleNearK));
             float baseN = min(saturate(F * p.intensity * surfW * roadKN * mix(1.0f, dampN, roadW)), capN) * dirFade * surfFade;
             baseN *= mix(1.0f, 1.18f, puddleNearK); // nhấn nhẹ phản chiếu xe trong vũng
             strength = baseN * edgeFade * distFade;
@@ -699,8 +701,8 @@ static NSString *ssrShaderSource(void) {
             // bán kính mờ (pixel): nền + theo khoảng cách + theo độ nhám hạt nhựa
             float pk = saturate(paintW);                        // xe giữ độ nét như bản gốc (1.5 / 0.12), đường dùng độ mờ mới
             float rr = (mix(p.blurBase, 1.5f, pk) + mix(p.blurDist, 0.12f, pk) * hitT) * size.y * 0.002f;
-            rr *= mix(1.0f, 0.14f, puddle * roadW);            // vũng nước: bóng xe rõ và ít nhòe hơn
-            rr *= mix(1.0f, 0.75f, nearK);                     // bóng xe/vật gần trên đường: nét như vũng nước
+            rr *= mix(1.0f, 0.07f, puddle * roadW);            // vũng nước: bóng xe rõ và ít nhòe hơn
+            rr *= mix(1.0f, 0.10f, nearK);                     // bóng xe/vật gần trên đường: nét như vũng nước
             rr *= mix(1.0f, 0.38f, saturate(paintW));          // sơn xe: giảm blur mạnh hơn, giữ chi tiết màu sơn và phản chiếu
             rr *= 1.0f + 0.6f * rough * (1.0f - nearK) * p.roadRough;   // nhựa sần: tán xạ rộng hơn (vật gần thì không)
             rr *= mix(1.0f, 0.16f, sh);                  // sau mưa: phản chiếu xe/đường nét hơn
@@ -1407,6 +1409,9 @@ static void ssrProbeConsume(uint32_t idx) {
     }
     float enterE = MAX(gThrE * 0.88f, dryBaseE + 0.0018f);
     float holdE  = MAX(0.0070f, dryBaseE + 0.0012f);
+    // log thực tế: cảnh khô vẫn cho E tới ~0.020, đang mưa ~0.023-0.030. Ngưỡng giữ thấp hơn mức khô => giọt đọng mãi.
+    enterE = MAX(enterE, SSR_AUTO_ENTER_MIN);
+    holdE  = MAX(holdE,  SSR_AUTO_HOLD_MIN);
 
     // Bật: cần cả dấu hiệu vệt sáng và biến đổi theo thời gian; ngưỡng có thích nghi theo nền khô.
     // Giữ: ngưỡng thấp hơn để mưa nhẹ/đứng camera không làm hiệu ứng tắt bật liên tục.
@@ -1518,8 +1523,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
             dryHoldRemaining = SSR_DRAIN_HOLD;
         }
         // phản chiếu: lúc mưa / kính còn ướt giữ như cũ; kính sạch rồi thì nét dần
-        BOOL glassWet = (gRainAmt > 0.001f) && (gDrain < 0.6f);
-        float sT = glassWet ? 0.0f : gSharpMax;
+        float sT = gSharpMax;
         float sRate = (sT > gSharp) ? 2.0f : 0.8f;
         gSharp += (sT - gSharp) * MIN(1.0f, dt / sRate);
         if (gRainMode != 0) { gHavePrev = NO; }

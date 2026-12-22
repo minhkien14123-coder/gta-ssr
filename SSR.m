@@ -752,13 +752,14 @@ static NSString *ssrShaderSource(void) {
         // vòng đời: lớn dần -> giữ -> bay hơi/rơi mất
         float life = fract(t * (0.05f + 0.07f * r.y) * (1.0f + 2.0f * racing) + r.z * 7.0f);
         float grow = smoothstep(0.0f, 0.12f, life) * (1.0f - smoothstep(0.80f, 1.0f, life));
-        float rad = sz * (0.35f + 0.65f * r.y * r.y) * grow;
+        float rad = sz * (0.20f + 0.80f * r.y * r.y * r.y) * grow;   // nhiều giọt nhỏ, ít giọt to
         if (rad < 0.012f) return o;
 
-        float stretch = min(1.0f + racing * 2.6f * r.y, 0.46f / rad);   // vệt dài theo chiều bay, không vượt ô lưới
+        float stretch = min(1.12f + 0.25f * r.z + racing * 2.6f * r.y, 0.46f / rad);   // vệt dài theo chiều bay, không vượt ô lưới
         float2 pos = float2(0.5f) + (r.yz - 0.5f) * (1.0f - 2.0f * rad * float2(1.0f, stretch));   // giữ giọt nằm trọn trong ô => không bị cắt thành lưỡi liềm
         float2 dv = (l - pos) * float2(1.0f, 1.0f / stretch);
         float2 nn = dv / rad;
+        nn.x /= (1.0f + 0.16f * clamp(nn.y, -1.0f, 1.0f));          // đáy giọt phình ra như giọt nước sệ xuống do trọng lực
         float nl = length(nn);
         float m = 1.0f - smoothstep(0.86f, 1.0f, nl);
         if (m <= 0.0f) return o;
@@ -769,13 +770,13 @@ static NSString *ssrShaderSource(void) {
         float3 L = normalize(float3(-0.5f, -0.6f, 0.62f));
 
         o.mask = m;
-        o.off  = -nn * (rad / cols) * 3.2f * m;                    // khúc xạ ngược (đảo ảnh), đủ mạnh để thấy ảnh đảo trong giọt
+        o.off  = -nn * (rad / cols) * 4.6f * m;                    // khúc xạ ngược (đảo ảnh), đủ mạnh để thấy ảnh đảo trong giọt
         // điểm sáng chính + viền sáng mảnh ở mép giọt (đặc trưng LensRain)
         float hl   = pow(saturate(dot(N, L)), 48.0f);
         float ring = smoothstep(0.72f, 0.93f, nl) * (1.0f - smoothstep(0.96f, 1.0f, nl));
         float lit  = 0.5f + 0.5f * dot(normalize(nn + 1e-4f), L.xy * -1.0f);
-        o.spec = saturate(hl + ring * (0.28f + 0.35f * lit)) * m;
-        o.rim  = smoothstep(0.55f, 0.95f, nl) * (1.0f - smoothstep(0.95f, 1.0f, nl)) * 0.5f * m;
+        o.spec = saturate(hl + ring * 0.12f * lit * lit) * m;          // chỉ còn điểm sáng + ánh viền rất nhẹ phía hứng sáng (hết kiểu bong bóng)
+        o.rim  = saturate(smoothstep(0.45f, 0.95f, nl) * (0.35f + 0.65f * (1.0f - lit)) * 1.4f) * m;   // viền tối, đậm nhất phía khuất sáng
         // vệt nước phía sau giọt khi bay (racing)
         o.trail = racing * (1.0f - smoothstep(0.0f, 1.0f, fabs(dv.x) / (rad * 0.8f))) * step(0.0f, dv.y) * 0.5f * (1.0f - smoothstep(0.0f, stretch * 1.2f, dv.y / rad));
         return o;
@@ -905,9 +906,9 @@ static NSString *ssrShaderSource(void) {
         DropOut qc = qa;
         if (qm > 0.01f) {
             float qs = max(0.3f, p.quantSize);
-            qa = quantLayer(st, t,  11.0f, 6.0f, 0.38f * dd * qm, 0.40f * qs, p.quantRacing);
-            qb = quantLayer(st, t,  24.0f, 7.0f, 0.50f * dd * qm, 0.34f * qs, p.quantRacing);
-            qc = quantLayer(st, t,  52.0f, 8.0f, 0.60f * dd * qm, 0.28f * qs, p.quantRacing * 0.6f);
+            qa = quantLayer(st, t,  11.0f, 6.0f, 0.24f * dd * qm, 0.40f * qs, p.quantRacing);
+            qb = quantLayer(st, t,  24.0f, 7.0f, 0.32f * dd * qm, 0.34f * qs, p.quantRacing);
+            qc = quantLayer(st, t,  52.0f, 8.0f, 0.40f * dd * qm, 0.28f * qs, p.quantRacing * 0.6f);
         }
 
         float2 off = a.off + b.off + c.off + d.off + e.off + qa.off + qb.off + qc.off;
@@ -937,7 +938,7 @@ static NSString *ssrShaderSource(void) {
         col = mix(col, blur * 0.93f, saturate(trail * (1.0f - m) * 0.8f * vis));
         // lõi giọt QuantV: hơi mờ + sáng lên như đĩa nước trong LensRain.png
         float3 lensCore = blur * 1.12f + float3(0.035f);
-        col = mix(col, lensCore, saturate(mq * 0.75f * vis * qm));
+        col = mix(col, lensCore, saturate(mq * 0.45f * vis * qm));
 
         // hình thái giọt: viền tối, lõi sáng nhẹ, điểm sáng phản chiếu
         col *= 1.0f - rim * 0.22f * vis;

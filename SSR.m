@@ -51,13 +51,15 @@
 #define SSR_WET_CONTRAST      0.06f    // tăng tương phản nhựa đường ẩm
 
 // ---- kiểu giọt mưa QuantV (giọt tròn, viền sáng, khúc xạ ngược như LensRain.png của QuantV) ----
-#define SSR_QUANTV_STYLE      1        // 1 = bật lớp giọt mưa kiểu QuantV chạy cùng SSR, 0 = giữ nguyên giọt cũ. ssr.ini: quantv=1
-#define SSR_QUANTV_AMOUNT     1.0f     // 1.0 = QuantV THAY HẲN giọt cũ; 0.5 = trộn cả hai; 0 = chỉ giọt cũ. ssr.ini: quantv_amount=0.8
+#define SSR_QUANTV_STYLE      1        // 1 = bật GIỌT MƯA TRÊN XE (kiểu Vehicle Raindrops của QuantV), 0 = tắt. ssr.ini: quantv=1
+#define SSR_QUANTV_AMOUNT     1.0f     // mật độ hạt nước trên xe (0..1). ssr.ini: quantv_amount=0.8
 #define SSR_QUANTV_RACING     0.0f     // 0 = Classic (giọt đứng/trượt chậm), 1 = Racing (giọt bị gió thổi bay lên + kéo vệt). ssr.ini: racing=0.6
-#define SSR_QUANTV_SIZE       1.0f     // nhân kích thước giọt QuantV (0.6 = nhỏ li ti, 1.5 = to). ssr.ini: quantv_size=1.2
+#define SSR_QUANTV_SIZE       1.0f     // nhân kích thước hạt nước trên xe (0.6 = nhỏ li ti, 1.5 = to). ssr.ini: quantv_size=1.2
+
+#define SSR_AA                0.6f     // khử răng cưa viền vật thể/xe (0 = tắt, 1 = mạnh). Chỉ làm mịn tại biên độ sâu nên không nhòe HUD. ssr.ini: aa=0.6
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
-#define SSR_DROPS_ENABLED     1        // bật giọt mưa trên ống kính (0 = tắt hẳn)
+#define SSR_DROPS_ENABLED     0        // giọt mưa bám MÀN HÌNH/ống kính: đã TẮT hẳn (không còn pass ssr_drops). Giọt mưa giờ nằm trên THÂN XE (xem SSR_QUANTV_*)
 #define SSR_RAIN_MODE         0        // 0 = TỰ ĐỘNG theo mưa của game, 1 = luôn bật, 2 = luôn tắt (nút trong game hoặc ssr.ini: rain=auto|1|0)
 #define SSR_AUTO_E            0.0085f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
 #define SSR_AUTO_T            0.20f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
@@ -175,7 +177,8 @@ typedef struct {
     float    quantMix;
     float    quantRacing;
     float    quantSize;
-    float    _pad0;
+    float    aa;
+    float    aaHist;
 } SSRParams;
 
 // Stringify nguyên khối MSL (không dùng #directive bên trong thân macro).
@@ -223,7 +226,8 @@ static NSString *ssrShaderSource(void) {
         float quantMix;
         float quantRacing;
         float quantSize;
-        float _pad0;
+        float aa;
+        float aaHist;
     };
 
     struct DropOut {
@@ -347,9 +351,43 @@ static NSString *ssrShaderSource(void) {
     }
 
     // ------------------------------ PASS 1: wet asphalt + SSR ------------------------------
+    // ------------------------------ hạt nước đọng trên sơn xe ------------------------------
+    // Dựng lại kiểu "Vehicle Raindrops" của QuantV: hạt tròn nhỏ bám trên thân xe, khúc xạ ngược, điểm sáng + viền tối.
+    // Hạt đứng yên (không trượt), số hạt tăng dần theo lượng mưa và giảm dần khi tạnh (density đã nhân rain, 1-drain).
+    DropOut carBeads(float2 st, float cols, float seed, float density, float sz) {
+        DropOut o;
+        o.off = float2(0.0f); o.mask = 0.0f; o.trail = 0.0f; o.spec = 0.0f; o.rim = 0.0f;
+        float2 sc = st * cols;
+        float2 id = floor(sc);
+        float2 l = fract(sc);
+        float3 r = hash32(id + float2(seed * 19.7f, seed * 4.3f));
+        if (r.x > density) return o;
+        float rad = sz * (0.20f + 0.80f * r.y * r.y * r.y);          // nhiều hạt nhỏ, ít hạt to
+        float2 pos = float2(0.5f) + (r.yz - 0.5f) * (1.0f - 2.0f * rad);
+        float2 nn = (l - pos) / rad;
+        nn.y /= (1.0f + 0.10f * r.z);                                // hạt hơi bầu dọc
+        nn.x /= (1.0f + 0.12f * clamp(nn.y, -1.0f, 1.0f));           // đáy hạt phình ra do trọng lực
+        float nl = length(nn);
+        float m = 1.0f - smoothstep(0.86f, 1.0f, nl);
+        if (m <= 0.0f) return o;
+        if (nl > 1.0f) nn /= nl;
+        nl = min(nl, 1.0f);
+        float hz = sqrt(max(0.0f, 1.0f - nl * nl));
+        float3 N = normalize(float3(nn, hz));
+        float3 L = normalize(float3(-0.5f, -0.6f, 0.62f));
+        o.mask = m;
+        o.off  = -nn * (rad / cols) * 4.0f * m;                      // khúc xạ ngược (đảo ảnh)
+        float hl  = pow(saturate(dot(N, L)), 40.0f);
+        float lit = 0.5f + 0.5f * dot(normalize(nn + 1e-4f), L.xy * -1.0f);
+        o.spec = saturate(hl + smoothstep(0.75f, 0.95f, nl) * 0.10f * lit * lit) * m;
+        o.rim  = saturate(smoothstep(0.45f, 0.95f, nl) * (0.35f + 0.65f * (1.0f - lit)) * 1.3f) * m;
+        return o;
+    }
+
     kernel void ssr(texture2d<float, access::sample> src   [[texture(0)]],
                     depth2d<float, access::read>    depth [[texture(1)]],
                     texture2d<float, access::write> dst   [[texture(2)]],
+                    texture2d<float, access::read>  hist  [[texture(3)]],
                     constant SSRParams &p                 [[buffer(0)]],
                     uint2 gid                             [[thread_position_in_grid]])
     {
@@ -360,6 +398,61 @@ static NSString *ssrShaderSource(void) {
         float2 uv = (float2(gid) + 0.5f) / size;
 
         float4 base = src.read(gid);
+
+        // ---- khử răng cưa viền vật thể (FXAA nhẹ, chỉ tại biên độ sâu => viền xe/vật thể, không làm mờ HUD) ----
+        if (p.aa > 0.01f) {
+            float2 dszA = float2(float(depth.get_width()), float(depth.get_height()));
+            float2 uvA = (floor(clamp(uv * dszA, float2(0.0f), dszA - float2(1.0f))) + 0.5f) / dszA;
+            float2 dtA = 1.0f / dszA;
+            float lzC = linDepth(fetchDepth(depth, uvA), p);
+            float lzL = linDepth(fetchDepth(depth, uvA + float2(-dtA.x, 0.0f)), p);
+            float lzR = linDepth(fetchDepth(depth, uvA + float2( dtA.x, 0.0f)), p);
+            float lzU = linDepth(fetchDepth(depth, uvA + float2(0.0f, -dtA.y)), p);
+            float lzD = linDepth(fetchDepth(depth, uvA + float2(0.0f,  dtA.y)), p);
+            float dzA = max(max(fabs(lzC - lzL), fabs(lzC - lzR)), max(fabs(lzC - lzU), fabs(lzC - lzD)));
+            float edgeA = smoothstep(0.04f, 0.10f, dzA / max(lzC, 1.0f));        // chênh độ sâu tương đối => biên vật thể
+            if (edgeA > 0.01f) {
+                int2 gi = int2(gid);
+                int2 mx2 = int2(int(W) - 1, int(H) - 1);
+                float3 cN = src.read(uint2(clamp(gi + int2(0, -1), int2(0), mx2))).rgb;
+                float3 cS = src.read(uint2(clamp(gi + int2(0,  1), int2(0), mx2))).rgb;
+                float3 cE = src.read(uint2(clamp(gi + int2( 1, 0), int2(0), mx2))).rgb;
+                float3 cW = src.read(uint2(clamp(gi + int2(-1, 0), int2(0), mx2))).rgb;
+                float lN = luma(cN), lS = luma(cS), lE = luma(cE), lW = luma(cW), lM = luma(base.rgb);
+                float lMax = max(max(max(lN, lS), max(lE, lW)), lM);
+                float lMin = min(min(min(lN, lS), min(lE, lW)), lM);
+                if (lMax - lMin > 0.035f) {                                       // chỉ khi viền có tương phản thật
+                    float2 gdir = float2(lE - lW, lS - lN);                        // hướng gradient (vuông góc với viền)
+                    float2 edir = float2(-gdir.y, gdir.x);                         // hướng dọc theo viền
+                    edir /= max(length(edir), 1e-4f);
+                    float2 pxA = 1.0f / size;
+                    constexpr sampler smpA(coord::normalized, address::clamp_to_edge, filter::linear);
+                    float3 s1 = src.sample(smpA, uv + edir * pxA * 0.5f, level(0.0f)).rgb;
+                    float3 s2 = src.sample(smpA, uv - edir * pxA * 0.5f, level(0.0f)).rgb;
+                    float3 s3 = src.sample(smpA, uv + edir * pxA * 1.5f, level(0.0f)).rgb;
+                    float3 s4 = src.sample(smpA, uv - edir * pxA * 1.5f, level(0.0f)).rgb;
+                    float3 sm = (base.rgb * 2.0f + s1 + s2 + (s3 + s4) * 0.5f) / 5.0f;
+                    float lSm = luma(sm);
+                    if (lSm >= lMin - 0.02f && lSm <= lMax + 0.02f) {              // không để vầng sáng/tối lạ
+                        base.rgb = mix(base.rgb, sm, saturate(p.aa * edgeA));
+                    }
+                }
+                // ---- ổn định theo thời gian: hòa ảnh khung trước (đã kẹp theo màu 3x3 lân cận khung này => không bóng ma) ----
+                if (p.aaHist > 0.5f) {
+                    float3 nmn = float3(1e4f);
+                    float3 nmx = float3(-1e4f);
+                    for (int ty = -1; ty <= 1; ++ty) {
+                        for (int tx = -1; tx <= 1; ++tx) {
+                            float3 tc = src.read(uint2(clamp(gi + int2(tx, ty), int2(0), mx2))).rgb;
+                            nmn = min(nmn, tc);
+                            nmx = max(nmx, tc);
+                        }
+                    }
+                    float3 hc = clamp(hist.read(gid).rgb, nmn, nmx);
+                    base.rgb = mix(base.rgb, hc, saturate(0.80f * p.aa * edgeA));
+                }
+            }
+        }
         dst.write(base, gid);
 
         float2 dsz = float2(float(depth.get_width()), float(depth.get_height()));
@@ -439,6 +532,39 @@ static NSString *ssrShaderSource(void) {
         neutralSilver = min(neutralSilver * 1.10f + float3(0.008f), float3(1.0f));
         base.rgb = mix(base.rgb, neutralSilver, silverMask);
         if (silverMask > 0.001f) dst.write(base, gid);
+
+        // ---- hạt mưa đọng trên thân xe (chỉ vùng sơn cong; số hạt theo mưa hiện tại) ----
+        float carRainK = saturate(p.rain) * (1.0f - saturate(p.drain)) * saturate(p.quantMix);
+        float carPaint = smoothstep(0.45f, 0.85f, paintW);
+        if (carRainK > 0.02f && carPaint > 0.02f) {
+            float aspC = size.x / size.y;
+            float2 stC = float2(uv.x * aspC, uv.y);
+            float qsC = max(0.3f, p.quantSize);
+            float wA = 1.0f - smoothstep(6.0f, 12.0f, L0);            // xe gần: hạt to
+            float wC = smoothstep(14.0f, 28.0f, L0);                  // xe xa: hạt li ti
+            float wB = saturate(1.0f - wA - wC);
+            DropOut cA = DropOut{float2(0.0f), 0.0f, 0.0f, 0.0f, 0.0f};
+            DropOut cB = cA;
+            DropOut cC = cA;
+            if (wA > 0.01f) cA = carBeads(stC, 22.0f,  11.0f, 0.55f * carRainK, 0.34f * qsC);
+            if (wB > 0.01f) cB = carBeads(stC, 48.0f,  12.0f, 0.65f * carRainK, 0.32f * qsC);
+            if (wC > 0.01f) cC = carBeads(stC, 100.0f, 13.0f, 0.70f * carRainK, 0.30f * qsC);
+            float cm   = max(cA.mask * wA, max(cB.mask * wB, cC.mask * wC));
+            float2 co  = cA.off * wA + cB.off * wB + cC.off * wC;
+            float cs   = max(cA.spec * wA, max(cB.spec * wB, cC.spec * wC));
+            float cr   = max(cA.rim * wA, max(cB.rim * wB, cC.rim * wC));
+            if (cm > 0.001f) {
+                constexpr sampler smpCar(coord::normalized, address::clamp_to_edge, filter::linear);
+                float2 offC = float2(co.x / aspC, co.y) * carPaint;
+                float3 refrC = src.sample(smpCar, uv + offC, level(0.0f)).rgb;
+                float3 colC = mix(base.rgb, refrC, saturate(cm * 0.80f * carPaint));
+                colC *= 1.0f - cr * 0.28f * carPaint;
+                colC *= 1.0f + 0.05f * cm * carPaint;
+                colC += float3(cs * carPaint * 0.70f);                // điểm sáng phản chiếu trên hạt nước
+                base.rgb = colC;
+                dst.write(base, gid);
+            }
+        }
         if (roadW + paintW < 0.01f) return;
 
         // ---- puddle mask: độ tối luminance + FBM ----
@@ -965,6 +1091,8 @@ static id<MTLComputePipelineState> gPSO;
 static id<MTLComputePipelineState> gPSODrops;
 static id<MTLTexture>              gScratch;
 static id<MTLTexture>              gScratch2;
+static id<MTLTexture>              gHist;        // ảnh khung trước (ổn định viền theo thời gian)
+static BOOL                        gHistValid;
 static id<MTLTexture>              gDepthCopy;
 static os_unfair_lock              gLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<id<MTLTexture>> *gCand;
@@ -1173,6 +1301,7 @@ static float gQuantAmt = SSR_QUANTV_AMOUNT;
 static float gQuantRacing = SSR_QUANTV_RACING;
 static float gQuantSize = SSR_QUANTV_SIZE;
 static BOOL  gQuantOn = SSR_QUANTV_STYLE;
+static float gAA = SSR_AA;
 static NSDate *gIniDate;
 static BOOL  gFlashOn = NO; // flash désactivé par défaut
 static double gNextFlash = 0.0;
@@ -1213,6 +1342,8 @@ static void ssrReloadConfig(void) {
             gDrainTime = MAX(1.0f, MIN(15.0f, [[l substringFromIndex:6] floatValue]));
         } else if ([l hasPrefix:@"sharp="]) {
             gSharpMax = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:6] floatValue]));
+        } else if ([l hasPrefix:@"aa="]) {
+            gAA = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:3] floatValue]));
         } else if ([l hasPrefix:@"quantv="]) {
             gQuantOn = ([[l substringFromIndex:7] floatValue] > 0.5f);
         } else if ([l hasPrefix:@"quantv_amount="]) {
@@ -1539,9 +1670,16 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.drain         = gDrain;
     prm.sharp         = gSharp;
     prm.quantMix      = gQuantOn ? gQuantAmt : 0.0f;
-    SSR_LOG_ONCE(@"QuantV drops: on=%d amount=%.2f racing=%.2f size=%.2f", gQuantOn, gQuantAmt, gQuantRacing, gQuantSize);
+    SSR_LOG_ONCE(@"Giọt mưa trên xe: on=%d density=%.2f size=%.2f (giọt bám màn hình đã tắt)", gQuantOn, gQuantAmt, gQuantSize);
     prm.quantRacing   = gQuantRacing;
     prm.quantSize     = gQuantSize;
+    prm.aa            = gAA;
+    if (gAA > 0.01f && (!gHist || gHist.width != color.width || gHist.height != color.height || gHist.pixelFormat != cf)) {
+        gHist = makeScratch(cf, color.width, color.height, MTLTextureUsageShaderRead, NO);
+        gHistValid = NO;
+        if (!gHist) SSRLog(@"không tạo được texture lịch sử khử răng cưa, chỉ dùng làm mịn trong khung hình");
+    }
+    prm.aaHist        = (gAA > 0.01f && gHist && gHistValid) ? 1.0f : 0.0f;
     prm.maxLod        = (float)MIN((NSUInteger)7, gScratch.mipmapLevelCount - 1);
 
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -1575,6 +1713,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     [ce setTexture:gScratch  atIndex:0];
     [ce setTexture:depthSrc  atIndex:1];
     [ce setTexture:(useDrops ? mid : color) atIndex:2];
+    [ce setTexture:(gHist ? gHist : gScratch) atIndex:3];   // lịch sử (không dùng khi aaHist = 0)
     [ce setBytes:&prm length:sizeof(prm) atIndex:0];
     [ce dispatchThreadgroups:g threadsPerThreadgroup:tg];
 
@@ -1587,6 +1726,19 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         [ce dispatchThreadgroups:g threadsPerThreadgroup:tg];
     }
     [ce endEncoding];
+
+    // lưu khung hình vừa xử lý làm lịch sử cho khung sau
+    if (gAA > 0.01f && gHist) {
+        id<MTLBlitCommandEncoder> bh = [cb blitCommandEncoder];
+        if (bh) {
+            [bh copyFromTexture:color sourceSlice:0 sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(color.width, color.height, 1)
+                      toTexture:gHist destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [bh endEncoding];
+            gHistValid = YES;
+        }
+    }
 
     if (SSR_DROPS_ENABLED && !useDrops) {
         static uint32_t sDropWhy = 0;

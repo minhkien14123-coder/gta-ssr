@@ -59,7 +59,7 @@
 #define SSR_AA                0.35f     // khử răng cưa viền vật thể/xe (0 = tắt, 1 = mạnh). Chỉ làm mịn tại biên độ sâu nên không nhòe HUD. ssr.ini: aa=0.6
 
 #define SSR_DEBUG_BYPASS      0        // 1 = tắt hẳn SSR (chỉ để kiểm tra sọc có do SSR không)
-#define SSR_DROPS_ENABLED     1        // giọt mưa bám MÀN HÌNH: 1 = bật pass ssr_drops, tự động theo thời tiết do script Screen_Effect báo
+#define SSR_DROPS_ENABLED     1        // giọt mưa bám MÀN HÌNH: 1 = bật pass ssr_drops, tự động bằng bộ dò mưa trong hình
 #define SSR_RAIN_MODE         0        // 0 = tự động theo thời tiết (không còn nút bật/tắt)
 #define SSR_AUTO_E            0.0085f   // ngưỡng "có vệt mưa" (độ nhiều đường mảnh sáng trên màn hình). Thấp = nhạy hơn
 #define SSR_AUTO_T            0.20f    // ngưỡng nhấp nháy theo thời gian (vệt mưa chuyển động, cây cối đứng yên). Thấp = nhạy hơn
@@ -70,7 +70,7 @@
 #define SSR_DROP_DENSITY      1.8f     // nhân mật độ giọt (0.5 = thưa, 2 = dày). Đổi lúc chơi: ssr.ini -> density=1.3
 #define SSR_DESTREAK          0.0f     // (đã tắt: bước này làm mờ cả khung hình) // xoá vệt mưa dài của game (video không có vệt này). 0 = giữ nguyên, 1 = xoá mạnh. ssr.ini: destreak=0.5
 #define SSR_DESTREAK_RADIUS   0.0055f  // bán kính dò vệt (nhân chiều cao màn hình). Vệt to thì tăng lên 0.008
-#define SSR_DRAIN_TIME        4.5f     // thời gian giọt chảy hết sau khi bắt đầu trượt
+#define SSR_DRAIN_TIME        8.0f     // thời gian giọt chảy hết sau khi bắt đầu trượt
 #define SSR_DRAIN_HOLD        4.5f     // giữ giọt đứng yên 4.5 giây sau khi tạnh mưa
 #define SSR_SHARP             1.0f     // độ nét phản chiếu sau mưa (0 = như cũ/mờ, 1 = nét tối đa). ssr.ini: sharp=0.7
 #define SSR_LIGHTNING         0        // bật chớp ngẫu nhiên khi bộ dò xác nhận mưa; ssr.ini flash=0 để tắt
@@ -988,7 +988,7 @@ static NSString *ssrShaderSource(void) {
         gl /= 9.0f;
         // hết mưa: vùng kính sạch quét từ trên xuống, giọt trượt nhanh dần xuống dưới
         float drn = saturate(p.drain);
-        float front = mix(-0.15f, 1.25f, drn);
+        float front = mix(-0.15f, 1.25f, smoothstep(0.45f, 1.0f, drn));   // chảy trước, nửa sau mới khô dần
         float clearK = smoothstep(front - 0.12f, front + 0.12f, uv.y);
         float vis = p.dropStrength * saturate(p.rain) * (1.0f - smoothstep(0.55f, 0.85f, gl)) * edge * clearK;
         if (vis < 0.01f) { dst.write(float4(destreakRain(src, uv, size, base.rgb, p), base.a), gid); return; }
@@ -1423,57 +1423,8 @@ static void ssrProbeConsume(uint32_t idx) {
     }
 }
 
-// ---- thời tiết do script trong game ghi ra scripts/ssr_weather.txt ("1" = ướt, "0" = khô) ----
-static volatile BOOL gScriptRain;
-static volatile BOOL gScriptSeen;
-
-static void ssrPollWeather(void) {
-    static dispatch_queue_t q;
-    static dispatch_once_t once;
-    static NSDate *start;
-    dispatch_once(&once, ^{
-        q = dispatch_queue_create("ssr.weather", DISPATCH_QUEUE_SERIAL);
-        start = NSDate.date;   // bỏ qua file cũ từ lần chơi trước
-    });
-    dispatch_async(q, ^{
-        static NSString *path;
-        static double nextSearch;
-        NSFileManager *fm = NSFileManager.defaultManager;
-        if (!path) {
-            double now = CACurrentMediaTime();
-            if (now < nextSearch) return;
-            nextSearch = now + 10.0;
-            NSString *home = NSHomeDirectory();
-            static int tries;
-            BOOL report = (++tries == 3);   // sau ~20s vẫn chưa thấy thì ghi chẩn đoán 1 lần
-            NSDirectoryEnumerator *en = [fm enumeratorAtPath:home];
-            for (NSString *rel in en) {
-                if (report && [rel.lastPathComponent isEqualToString:@"Screen_Effect.dll"])
-                    SSRLog(@"chẩn đoán: thấy script tại %@/%@", home, rel);
-                if (report && [en.fileAttributes.fileType isEqualToString:NSFileTypeSymbolicLink])
-                    SSRLog(@"chẩn đoán: liên kết %@ -> %@", rel,
-                           [fm destinationOfSymbolicLinkAtPath:[home stringByAppendingPathComponent:rel] error:nil]);
-                if (![rel.lastPathComponent isEqualToString:@"ssr_weather.txt"]) continue;
-                if (report) SSRLog(@"chẩn đoán: có %@/%@ (nếu vẫn chưa kết nối thì file không được cập nhật)", home, rel);
-                NSString *full = [home stringByAppendingPathComponent:rel];
-                NSDate *md = [[fm attributesOfItemAtPath:full error:nil] fileModificationDate];
-                if (md && [md compare:start] == NSOrderedDescending) { path = full; break; }
-            }
-            if (!path) {
-                if (report) SSRLog(@"chẩn đoán: chưa có ssr_weather.txt mới trong %@", home);
-                return;
-            }
-            SSRLog(@"đã thấy file thời tiết: %@", path);
-        }
-        NSString *t = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        // đọc trúng lúc đang ghi thì rỗng: giữ trạng thái cũ
-        if ([t hasPrefix:@"1"]) { gScriptRain = YES; gScriptSeen = YES; }
-        else if ([t hasPrefix:@"0"]) { gScriptRain = NO; gScriptSeen = YES; }
-    });
-}
-
 static NSString *rainTitle(void) {
-    return gRainMode == 0 ? (gScriptSeen ? @"MƯA: TỰ ĐỘNG" : @"MƯA: CHỜ SCRIPT") : (gRainMode == 1 ? @"MƯA: BẬT" : @"MƯA: TẮT");
+    return gRainMode == 0 ? @"MƯA: TỰ ĐỘNG" : (gRainMode == 1 ? @"MƯA: BẬT" : @"MƯA: TẮT");
 }
 
 #pragma mark - Nút bật/tắt mưa trong game
@@ -1537,12 +1488,6 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     os_unfair_lock_unlock(&gLock);
 
     gFrame++;
-    if ((gFrame % 30) == 1) {
-        ssrPollWeather();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [gToggleBtn setTitle:rainTitle() forState:UIControlStateNormal];
-        });
-    }
     if ((gFrame % 120) == 1) ssrReloadConfig();
 
     // mưa hiệu dụng: theo bộ dò hình ảnh; giữ giọt 4.5s sau khi tạnh rồi mới chảy trong 4.5s.
@@ -1552,7 +1497,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         float dt = lastT > 0.0 ? (float)fmin(0.2, nowT - lastT) : 0.016f;
         lastT = nowT;
         BOOL wantRain = (gRainMode == 1) ? YES : (gRainMode == 2) ? NO
-                      : gScriptRain; // AUTO: theo thời tiết thật do script báo; chưa thấy script thì KHÔ
+                      : ((gPSOProbe != nil) && gAutoRaining); // AUTO: chỉ bật khi bộ dò hình ảnh xác nhận mưa
         static float dryHoldRemaining = 0.0f;
         if (wantRain) {
             dryHoldRemaining = SSR_DRAIN_HOLD;
@@ -1741,7 +1686,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     MTLSize g  = MTLSizeMake((color.width + 7) / 8, (color.height + 7) / 8, 1);
 
     // dò mưa (chỉ ở chế độ TỰ ĐỘNG)
-    if (0 && gPSOProbe) {   // không đoán mưa bằng hình ảnh nữa
+    if (gPSOProbe && gRainMode == 0) {
         uint32_t pidx = gFrame % 3;
         [ce setComputePipelineState:gPSOProbe];
         [ce setTexture:gScratch atIndex:0];

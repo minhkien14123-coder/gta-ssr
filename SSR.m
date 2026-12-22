@@ -52,7 +52,7 @@
 
 // ---- kiểu giọt mưa QuantV (giọt tròn, viền sáng, khúc xạ ngược như LensRain.png của QuantV) ----
 #define SSR_QUANTV_STYLE      1        // 1 = bật lớp giọt mưa kiểu QuantV chạy cùng SSR, 0 = giữ nguyên giọt cũ. ssr.ini: quantv=1
-#define SSR_QUANTV_AMOUNT     0.85f    // độ đậm lớp giọt QuantV (0..1). ssr.ini: quantv_amount=0.8
+#define SSR_QUANTV_AMOUNT     1.0f     // 1.0 = QuantV THAY HẲN giọt cũ; 0.5 = trộn cả hai; 0 = chỉ giọt cũ. ssr.ini: quantv_amount=0.8
 #define SSR_QUANTV_RACING     0.0f     // 0 = Classic (giọt đứng/trượt chậm), 1 = Racing (giọt bị gió thổi bay lên + kéo vệt). ssr.ini: racing=0.6
 #define SSR_QUANTV_SIZE       1.0f     // nhân kích thước giọt QuantV (0.6 = nhỏ li ti, 1.5 = to). ssr.ini: quantv_size=1.2
 
@@ -886,21 +886,28 @@ static NSString *ssrShaderSource(void) {
         // Khớp video: giọt li ti dày đặc, giọt vừa thưa, giọt lớn trượt rất ít.
         float dd = p.dropDensity;
         float qm = saturate(p.quantMix);
-        float ddc = dd * (1.0f - 0.55f * qm);                            // có lớp QuantV thì giảm giọt cũ để khỏi quá dày
-        DropOut a = slideLayer(st, t,  9.0f, 1.0f, 0.040f * ddc);        // giọt lớn trượt
-        DropOut b = slideLayer(st, t, 22.0f, 2.0f, 0.080f * ddc);        // giọt vừa trượt
-        DropOut c = staticLayer(st, t, 34.0f, 3.0f, 0.08f * ddc, 0.19f); // giọt vừa bám
-        DropOut d = staticLayer(st, t, 60.0f, 4.0f, 0.13f * ddc, 0.22f); // giọt nhỏ
-        DropOut e = staticLayer(st, t, 110.0f, 5.0f, 0.16f * ddc, 0.20f);// giọt li ti
+        float ddc = dd * (1.0f - qm);                                    // QuantV = 1.0 thay hẳn giọt cũ; 0 = chỉ giọt cũ; ở giữa = trộn cả hai
+        DropOut a = DropOut{float2(0.0f), 0.0f, 0.0f, 0.0f, 0.0f};
+        DropOut b = a;
+        DropOut c = a;
+        DropOut d = a;
+        DropOut e = a;
+        if (ddc > 0.001f) {                                              // giọt cũ chỉ tính khi còn dùng => nhẹ máy hơn
+            a = slideLayer(st, t,  9.0f, 1.0f, 0.040f * ddc);            // giọt lớn trượt
+            b = slideLayer(st, t, 22.0f, 2.0f, 0.080f * ddc);            // giọt vừa trượt
+            c = staticLayer(st, t, 34.0f, 3.0f, 0.08f * ddc, 0.19f);     // giọt vừa bám
+            d = staticLayer(st, t, 60.0f, 4.0f, 0.13f * ddc, 0.22f);     // giọt nhỏ
+            e = staticLayer(st, t, 110.0f, 5.0f, 0.16f * ddc, 0.20f);    // giọt li ti
+        }
         // lớp giọt kiểu QuantV: 3 cỡ (to / vừa / li ti), cộng dồn vào cùng bộ khúc xạ
         DropOut qa = DropOut{float2(0.0f), 0.0f, 0.0f, 0.0f, 0.0f};
         DropOut qb = qa;
         DropOut qc = qa;
         if (qm > 0.01f) {
             float qs = max(0.3f, p.quantSize);
-            qa = quantLayer(st, t,  14.0f, 6.0f, 0.34f * dd * qm, 0.30f * qs, p.quantRacing);
-            qb = quantLayer(st, t,  30.0f, 7.0f, 0.46f * dd * qm, 0.26f * qs, p.quantRacing);
-            qc = quantLayer(st, t,  64.0f, 8.0f, 0.55f * dd * qm, 0.22f * qs, p.quantRacing * 0.6f);
+            qa = quantLayer(st, t,  11.0f, 6.0f, 0.38f * dd * qm, 0.40f * qs, p.quantRacing);
+            qb = quantLayer(st, t,  24.0f, 7.0f, 0.50f * dd * qm, 0.34f * qs, p.quantRacing);
+            qc = quantLayer(st, t,  52.0f, 8.0f, 0.60f * dd * qm, 0.28f * qs, p.quantRacing * 0.6f);
         }
 
         float2 off = a.off + b.off + c.off + d.off + e.off + qa.off + qb.off + qc.off;
@@ -914,6 +921,7 @@ static NSString *ssrShaderSource(void) {
         float rim = max(max(max(a.rim, b.rim), max(c.rim, d.rim)), e.rim);
         rim = max(rim, max(qa.rim, max(qb.rim, qc.rim)));
 
+        float mq = max(qa.mask, max(qb.mask, qc.mask));          // vùng giọt QuantV
         float2 offS = float2(off.x / asp, off.y) * vis;
         float2 suv = uv + offS;
         float3 col = src.sample(smp, suv, level(0.0f)).rgb;
@@ -927,6 +935,9 @@ static NSString *ssrShaderSource(void) {
                      + src.sample(smp, suv + float2(0.0f, px.y * 3.0f), level(0.0f)).rgb
                      + src.sample(smp, suv - float2(0.0f, px.y * 3.0f), level(0.0f)).rgb) / 5.0f;
         col = mix(col, blur * 0.93f, saturate(trail * (1.0f - m) * 0.8f * vis));
+        // lõi giọt QuantV: hơi mờ + sáng lên như đĩa nước trong LensRain.png
+        float3 lensCore = blur * 1.12f + float3(0.035f);
+        col = mix(col, lensCore, saturate(mq * 0.75f * vis * qm));
 
         // hình thái giọt: viền tối, lõi sáng nhẹ, điểm sáng phản chiếu
         col *= 1.0f - rim * 0.22f * vis;
@@ -1527,6 +1538,7 @@ static void ssrEncode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     prm.drain         = gDrain;
     prm.sharp         = gSharp;
     prm.quantMix      = gQuantOn ? gQuantAmt : 0.0f;
+    SSR_LOG_ONCE(@"QuantV drops: on=%d amount=%.2f racing=%.2f size=%.2f", gQuantOn, gQuantAmt, gQuantRacing, gQuantSize);
     prm.quantRacing   = gQuantRacing;
     prm.quantSize     = gQuantSize;
     prm.maxLod        = (float)MIN((NSUInteger)7, gScratch.mipmapLevelCount - 1);

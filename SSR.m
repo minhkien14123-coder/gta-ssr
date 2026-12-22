@@ -51,7 +51,7 @@
 #define SSR_WET_CONTRAST      0.06f    // tăng tương phản nhựa đường ẩm
 
 // ---- kiểu giọt mưa QuantV (giọt tròn, viền sáng, khúc xạ ngược như LensRain.png của QuantV) ----
-#define SSR_QUANTV_STYLE      1        // 1 = bật GIỌT MƯA TRÊN XE (kiểu Vehicle Raindrops của QuantV), 0 = tắt. ssr.ini: quantv=1
+#define SSR_QUANTV_STYLE      0        // TẮT HOÀN TOÀN giọt mưa bám trên thân xe
 #define SSR_QUANTV_AMOUNT     1.0f     // mật độ hạt nước trên xe (0..1). ssr.ini: quantv_amount=0.8
 #define SSR_QUANTV_RACING     0.0f     // 0 = Classic (giọt đứng/trượt chậm), 1 = Racing (giọt bị gió thổi bay lên + kéo vệt). ssr.ini: racing=0.6
 #define SSR_QUANTV_SIZE       1.0f     // nhân kích thước hạt nước trên xe (0.6 = nhỏ li ti, 1.5 = to). ssr.ini: quantv_size=1.2
@@ -1300,7 +1300,7 @@ static float gDestreak = SSR_DESTREAK;
 static float gQuantAmt = SSR_QUANTV_AMOUNT;
 static float gQuantRacing = SSR_QUANTV_RACING;
 static float gQuantSize = SSR_QUANTV_SIZE;
-static BOOL  gQuantOn = SSR_QUANTV_STYLE;
+static BOOL  gQuantOn = NO;                  // khóa tắt giọt mưa trên xe
 static float gAA = SSR_AA;
 static NSDate *gIniDate;
 static BOOL  gFlashOn = NO; // flash désactivé par défaut
@@ -1345,7 +1345,7 @@ static void ssrReloadConfig(void) {
         } else if ([l hasPrefix:@"aa="]) {
             gAA = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:3] floatValue]));
         } else if ([l hasPrefix:@"quantv="]) {
-            gQuantOn = ([[l substringFromIndex:7] floatValue] > 0.5f);
+            gQuantOn = NO; // khóa cứng: bỏ qua quantv=1 trong ssr.ini
         } else if ([l hasPrefix:@"quantv_amount="]) {
             gQuantAmt = MAX(0.0f, MIN(1.0f, [[l substringFromIndex:14] floatValue]));
         } else if ([l hasPrefix:@"quantv_size="]) {

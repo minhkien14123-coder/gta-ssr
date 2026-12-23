@@ -1,4 +1,5 @@
-// SSR.m v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
+// SSR.m v6: phản chiếu lúc mưa rõ hơn (vẫn còn hạt đường), chặn mảng đen trên đường.
+// v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
 // v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
 // Không có giọt mưa. Mặc định bật theo thời tiết game; ssr.ini: rain=1 để luôn bật, rain=0 để tắt.
 // Build: -fobjc-arc, framework Foundation UIKit Metal QuartzCore
@@ -32,19 +33,19 @@ typedef struct {
 
 static SSRParams gCfg = {
     .nearZ = 0.1f, .farZ = 1000.0f,
-    .intensity = 1.6f,
-    .roadMax = 0.27f,                // trần phản chiếu của đường nhám
-    .puddleMax = 0.44f,              // trần trong vũng, vẫn thấp để không thành gương
+    .intensity = 2.4f,
+    .roadMax = 0.50f,                // trần phản chiếu của đường nhám
+    .puddleMax = 0.62f,              // trần trong vũng, vẫn thấp để không thành gương
     .puddleAmount = 0.32f,
-    .darken = 0.20f,
-    .rough = 0.8f,                   // 0 = bóng, 1 = rất nhám
-    .blur = 1.15f,
-    .streak = 3.0f,
+    .darken = 0.22f,
+    .rough = 0.45f,                  // 0 = bóng, 1 = rất nhám
+    .blur = 0.55f,
+    .streak = 1.6f,
     .paintMax = 0.30f,
     .thickness = 0.25f,
 };
 static float    gFov = 55.0f;
-static uint32_t gSteps = 40;
+static uint32_t gSteps = 48;
 
 #define SSR_MSL(...) @#__VA_ARGS__
 
@@ -228,13 +229,15 @@ static NSString *shaderSource(void) {
 
         float cosT = saturate(dot(N, -V));
         float fres = pow(1.0f - cosT, 5.0f);
-        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(p.roadMax, p.puddleMax, puddle));
+        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.10f, mix(p.roadMax, p.puddleMax, puddle));
         k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), rough), 1.0f, puddle);   // đá lì, khe ướt bóng
-        k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
+        k *= mix(0.55f * film, 1.0f / (1.0f + 0.02f * travel), conf);          // không trúng gì thì ánh trời nhẹ
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
         float nearObj = conf * (1.0f - smoothstep(3.0f, 11.0f, travel));
         k += nearObj * (0.07f + 0.15f * smoothstep(0.15f, 0.55f, satR)) * (0.75f + 0.25f * film);
+        // tường trắng, trời sáng: giảm bớt để đường không thành tấm gương trắng (đèn màu giữ nguyên)
+        k *= mix(1.0f, 0.60f, smoothstep(0.45f, 0.80f, luma(refl)) * (1.0f - smoothstep(0.15f, 0.55f, satR)));
         k *= road * p.rain;
 
         float3 col = base.rgb * (1.0f - p.darken * road * p.rain * (0.6f + 0.4f * film));
@@ -243,6 +246,10 @@ static NSString *shaderSource(void) {
         col += refl * bright * film * k * conf;                               // đèn thành vệt lấm tấm
         float paintK = min((0.10f + 0.90f * fres) * p.intensity, p.paintMax) * conf * paint * p.rain;
         col = mix(col, refl, saturate(paintK));
+        // đường không được tối hơn 72% màu gốc: khi chạy nhanh depth lệch hoặc tia trúng vật tối cũng không thành mảng đen
+        float low = lum * 0.72f;
+        float now = luma(col);
+        if (onRoad && now < low) col = mix(col, base.rgb, saturate((low - now) / max(lum - now, 1e-4f)));
         dst.write(float4(col, base.a), gid);
     }
 

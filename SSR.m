@@ -1,4 +1,5 @@
-// SSR.m v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
+// SSR.m v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
+// v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
 // Không có giọt mưa. Mặc định luôn bật; ssr.ini: rain=auto để chỉ bật khi mưa.
 // Build: -fobjc-arc, framework Foundation UIKit Metal QuartzCore
 // Chỉnh lúc đang chơi: Documents/ssr.ini (mỗi dòng key=value), xem hàm reloadConfig.
@@ -30,14 +31,14 @@ typedef struct {
 static SSRParams gCfg = {
     .nearZ = 0.1f, .farZ = 1000.0f,
     .intensity = 1.6f,
-    .roadMax = 0.22f,                // trần phản chiếu của đường nhám
-    .puddleMax = 0.40f,              // trần trong vũng, vẫn thấp để không thành gương
-    .puddleAmount = 0.25f,
-    .darken = 0.14f,
+    .roadMax = 0.27f,                // trần phản chiếu của đường nhám
+    .puddleMax = 0.44f,              // trần trong vũng, vẫn thấp để không thành gương
+    .puddleAmount = 0.32f,
+    .darken = 0.20f,
     .rough = 0.8f,                   // 0 = bóng, 1 = rất nhám
-    .blur = 1.0f,
+    .blur = 1.15f,
     .streak = 3.0f,
-    .paintMax = 0.16f,
+    .paintMax = 0.30f,
     .thickness = 0.25f,
 };
 static float    gFov = 55.0f;
@@ -119,7 +120,7 @@ static NSString *shaderSource(void) {
         float flatK = smoothstep(0.72f, 0.90f, N.y);
         float road = flatK * (1.0f - smoothstep(0.30f, 0.55f, sat)) * (1.0f - smoothstep(0.55f, 0.80f, lum))
                    * (1.0f - smoothstep(35.0f, 80.0f, L0));
-        float paint = (1.0f - flatK) * smoothstep(-0.2f, 0.1f, N.y) * (1.0f - smoothstep(12.0f, 24.0f, L0))
+        float paint = (1.0f - flatK) * smoothstep(-0.2f, 0.1f, N.y) * (1.0f - smoothstep(16.0f, 32.0f, L0))
                     * smoothstep(0.02f, 0.10f, sat + lum) * step(0.001f, p.paintMax);
         if (road + paint < 0.01f) return;
         float top = float(src.get_num_mip_levels() - 1u);
@@ -140,7 +141,7 @@ static NSString *shaderSource(void) {
         float puddle = smoothstep(0.05f, 0.35f, dark + (p.puddleAmount - 0.35f) * 0.8f);
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
         bool onRoad = road > paint;
-        float rough = saturate(p.rough) * (1.0f - 0.6f * puddle);
+        float rough = saturate(p.rough) * (1.0f - 0.35f * puddle);
 
         float3 R = reflect(V, N);
         float3 O = P + N * (0.015f + 0.004f * L0);
@@ -203,11 +204,11 @@ static NSString *shaderSource(void) {
         float3 refl = sky;
         if (conf > 0.0f) {
             float scale = p.blur * size.y / 720.0f;
-            float rad = onRoad ? (1.0f + travel * 2.5f) * rough : 1.0f + travel * 0.5f;
+            float rad = onRoad ? (1.0f + travel * 2.5f) * rough : 0.7f + travel * 0.25f;
             rad = clamp(rad * scale, 1.0f, size.y * 0.045f);
             float st = onRoad ? p.streak : 1.0f;
             // hạt đường xé vụn hình phản chiếu, chủ yếu theo chiều dọc
-            float2 wobble = onRoad ? float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.018f : float2(0.0f);
+            float2 wobble = onRoad ? float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.022f : float2(0.0f);
             float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
             float3 sum = float3(0.0f);
             float ws = 0.0f;
@@ -228,13 +229,17 @@ static NSString *shaderSource(void) {
         float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(p.roadMax, p.puddleMax, puddle));
         k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), rough), 1.0f, puddle);   // đá lì, khe ướt bóng
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
+        float mxR = max(refl.r, max(refl.g, refl.b));
+        float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
+        float nearObj = conf * (1.0f - smoothstep(3.0f, 11.0f, travel));
+        k += nearObj * (0.07f + 0.15f * smoothstep(0.15f, 0.55f, satR)) * (0.75f + 0.25f * film);
         k *= road * p.rain;
 
         float3 col = base.rgb * (1.0f - p.darken * road * p.rain * (0.6f + 0.4f * film));
         col = mix(col, refl, saturate(k));
         float bright = smoothstep(0.70f, 1.0f, max(refl.r, max(refl.g, refl.b)));
         col += refl * bright * film * k * conf;                               // đèn thành vệt lấm tấm
-        float paintK = min((0.04f + 0.96f * fres) * p.intensity, p.paintMax) * conf * paint * p.rain;
+        float paintK = min((0.10f + 0.90f * fres) * p.intensity, p.paintMax) * conf * paint * p.rain;
         col = mix(col, refl, saturate(paintK));
         dst.write(float4(col, base.a), gid);
     }
@@ -662,7 +667,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v4 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v5 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

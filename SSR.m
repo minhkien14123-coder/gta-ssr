@@ -1,6 +1,6 @@
 // SSR.m v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
 // v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
-// Không có giọt mưa. Mặc định luôn bật; ssr.ini: rain=auto để chỉ bật khi mưa.
+// Không có giọt mưa. Mặc định bật theo thời tiết game; ssr.ini: rain=1 để luôn bật, rain=0 để tắt.
 // Build: -fobjc-arc, framework Foundation UIKit Metal QuartzCore
 // Chỉnh lúc đang chơi: Documents/ssr.ini (mỗi dòng key=value), xem hàm reloadConfig.
 // debug=1 xem depth, debug=2 xem pháp tuyến, debug=3 xem mặt nạ (xanh lá = đường, đỏ = sơn, xanh dương = vũng).
@@ -10,6 +10,8 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <string.h>
 #import <os/lock.h>
 #include <math.h>
 #include <stdarg.h>
@@ -298,7 +300,7 @@ typedef struct {
 static id<MTLDevice>               gDev;
 static id<MTLComputePipelineState> gPSO, gProbe;
 static id<MTLBuffer>               gProbeBuf[3];
-static int                         gRainMode = 1;             // 0 tự động, 1 luôn bật, 2 luôn tắt
+static int                         gRainMode = 0;             // 0 theo thời tiết, 1 luôn bật, 2 luôn tắt
 static volatile BOOL               gRaining;
 static float                       gRain, gThrE = 0.0085f, gThrT = 0.20f;
 static id<MTLTexture>              gScratch, gDepthCopy, gSnap, gLast;
@@ -423,7 +425,47 @@ static id h_rce(id self, SEL _c, MTLRenderPassDescriptor *d) {
     return enc;
 }
 
-#pragma mark - Dò mưa
+#pragma mark - Thời tiết thật của game (qua ScriptHookV)
+
+// Hàm GET_RAIN_LEVEL của game: 0 = tạnh, càng lớn mưa càng to. Chỉ gọi được từ bên trong script.
+#define HASH_GET_RAIN_LEVEL 0x96695E368AD855F3ULL
+static void      (*sRegister)(void *, void (*)(void));
+static void      (*sWait)(uint32_t);
+static void      (*sInit)(uint64_t);
+static uint64_t *(*sCall)(void);
+static volatile float gGameRain = -1.0f;          // -1 = chưa đọc được từ game
+
+static void weatherScript(void) {
+    int wet = -1;
+    for (;;) {
+        sInit(HASH_GET_RAIN_LEVEL);
+        const uint64_t *r = sCall();
+        float v = 0.0f;
+        if (r) memcpy(&v, r, sizeof(v));
+        gGameRain = MAX(0.0f, MIN(1.0f, v));
+        int now = gGameRain > 0.02f;
+        if (now != wet) { wet = now; @autoreleasepool { SSRLog(@"thời tiết game: %@ (mức %.2f)", now ? @"MƯA" : @"tạnh", gGameRain); } }
+        sWait(200);
+    }
+}
+
+// Gọi lại được nhiều lần: ScriptHookV có thể nạp sau file này.
+static void hookWeather(void) {
+    static BOOL done;
+    if (done) return;
+    void *h = dlopen("@rpath/ScriptHookV.dylib", RTLD_NOLOAD | RTLD_NOW);
+    if (!h) h = RTLD_DEFAULT;
+    sRegister = (void (*)(void *, void (*)(void)))dlsym(h, "scriptRegister");
+    sWait = (void (*)(uint32_t))dlsym(h, "scriptWait");
+    sInit = (void (*)(uint64_t))dlsym(h, "nativeInit");
+    sCall = (uint64_t *(*)(void))dlsym(h, "nativeCall");
+    if (!sRegister || !sWait || !sInit || !sCall) return;
+    done = YES;
+    sRegister((void *)&gGameRain, weatherScript);
+    SSRLog(@"đã nối ScriptHookV để đọc thời tiết");
+}
+
+#pragma mark - Dò mưa (chỉ dùng khi không đọc được thời tiết game)
 
 #define PROBE_N (96 * 54)
 
@@ -509,7 +551,7 @@ static int chooseDepth(void) {
 
 static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     gFrame++;
-    if (gFrame % 120 == 1) reloadConfig();
+    if (gFrame % 120 == 1) { reloadConfig(); hookWeather(); }
 
     id<MTLTexture> depth = nil;
     CandInfo info = {0};
@@ -549,9 +591,10 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     double nowT = CACurrentMediaTime();
     float dt = lastT > 0 ? (float)MIN(0.1, nowT - lastT) : 0.016f;
     lastT = nowT;
-    BOOL want = gRainMode == 1 || (gRainMode == 0 && gRaining);
+    float level = gGameRain;                      // ưu tiên thời tiết game, không có mới đoán qua hình
+    BOOL want = gRainMode == 1 || (gRainMode == 0 && (level >= 0.0f ? level > 0.02f : gRaining));
     gRain = want ? MIN(1.0f, gRain + dt / 1.5f) : MAX(0.0f, gRain - dt / 8.0f);
-    BOOL probe = gRainMode == 0 && gProbe != nil;
+    BOOL probe = gRainMode == 0 && level < 0.0f && gProbe != nil;
     BOOL run = gRain > 0.001f || gCfg.debug != 0;
     if (!probe && !run) return;
 

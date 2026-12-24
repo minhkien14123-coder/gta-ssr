@@ -1,6 +1,6 @@
-// SSR.m v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
-// v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
-// Không có giọt mưa. Mặc định luôn bật; ssr.ini: rain=auto để chỉ bật khi mưa.
+// SSR.m v6: chỉ phản chiếu khi trời mưa VÀ chỉ trong vũng nước. Đường ngoài vũng và thân xe giữ nguyên.
+// Mưa lấy thẳng từ game (GET_RAIN_LEVEL qua ScriptHookV), không có ScriptHookV thì mới dò trên màn hình.
+// Mặc định tự động; ssr.ini: rain=1 ép luôn bật (để thử), rain=0 tắt hẳn.
 // Build: -fobjc-arc, framework Foundation UIKit Metal QuartzCore
 // Chỉnh lúc đang chơi: Documents/ssr.ini (mỗi dòng key=value), xem hàm reloadConfig.
 // debug=1 xem depth, debug=2 xem pháp tuyến, debug=3 xem mặt nạ (xanh lá = đường, đỏ = sơn, xanh dương = vũng).
@@ -11,6 +11,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -32,18 +33,18 @@ typedef struct {
 
 static SSRParams gCfg = {
     .nearZ = 0.1f, .farZ = 1000.0f,
-    .intensity = 1.6f,
+    .intensity = 1.0f,
     .roadMax = 0.27f,                // trần phản chiếu của đường nhám
-    .puddleMax = 0.44f,              // trần trong vũng, vẫn thấp để không thành gương
-    .puddleAmount = 0.32f,
-    .darken = 0.20f,
-    .rough = 0.8f,                   // 0 = bóng, 1 = rất nhám
-    .blur = 1.15f,
+    .puddleMax = 0.28f,              // trần trong vũng, thấp để không thành gương
+    .puddleAmount = 0.28f,
+    .darken = 0.14f,
+    .rough = 0.9f,                   // 0 = bóng, 1 = rất nhám
+    .blur = 1.6f,
     .streak = 3.0f,
-    .paintMax = 0.30f,
+    .paintMax = 0.0f,                // không phản chiếu trên thân xe
     .thickness = 0.25f,
     .mapL = 0.087f, .mapR = 0.207f, .mapT = 0.81f,
-    .carRefl = 1.0f,
+    .carRefl = 0.0f,                 // bỏ phần tô thêm màu xe / gầm xe (gây mảng loang dưới xe)
 };
 static float    gFov = 55.0f;
 static uint32_t gSteps = 40;
@@ -157,10 +158,12 @@ float mapFade(float2 uv, constant Params &p) {
         float wide = luma(src.sample(smp, uv, level(min(4.0f, top))).rgb);
         float wider = luma(src.sample(smp, uv, level(min(7.0f, top))).rgb);
         float dark = (wider - wide) / (wider + 0.03f);
-        float puddle = smoothstep(0.05f, 0.35f, dark + (p.puddleAmount - 0.35f) * 0.8f);
+        float puddle = smoothstep(0.12f, 0.40f, dark + (p.puddleAmount - 0.35f) * 0.8f);
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
+        road *= puddle;                                  // ngoài vũng: không phản chiếu, không làm tối
+        if (road + paint < 0.01f) return;
         bool onRoad = road > paint;
-        float rough = saturate(p.rough) * (1.0f - 0.35f * puddle) * (1.0f - 0.30f * puddle * min(p.carRefl, 1.0f));
+        float rough = saturate(p.rough);
 
         float3 R = reflect(V, N);
         float3 O = P + N * (0.015f + 0.004f * L0);
@@ -239,7 +242,7 @@ float mapFade(float2 uv, constant Params &p) {
             rad = clamp(rad * scale, 1.0f, size.y * 0.045f);
             float st = onRoad ? p.streak : 1.0f;
             // hạt đường xé vụn hình phản chiếu, chủ yếu theo chiều dọc
-            float2 wobble = onRoad ? float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.022f : float2(0.0f);
+            float2 wobble = onRoad ? float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.035f : float2(0.0f);
             float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
             float3 sum = float3(0.0f);
             float ws = 0.0f;
@@ -263,7 +266,7 @@ float mapFade(float2 uv, constant Params &p) {
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
         float nearObj = conf * (1.0f - smoothstep(3.0f, 11.0f, travel));
-        k += nearObj * (0.07f + 0.15f * smoothstep(0.15f, 0.55f, satR)) * (0.75f + 0.25f * film);
+        k += nearObj * 0.03f * film;
         k += nearObj * puddle * p.carRefl * (0.06f + 0.18f * smoothstep(0.15f, 0.55f, satR));   // màu sơn trong vũng
         k *= road * p.rain;
 
@@ -330,7 +333,7 @@ typedef struct {
 static id<MTLDevice>               gDev;
 static id<MTLComputePipelineState> gPSO, gProbe;
 static id<MTLBuffer>               gProbeBuf[3];
-static int                         gRainMode = 1;             // 0 tự động, 1 luôn bật, 2 luôn tắt
+static int                         gRainMode = 0;             // 0 tự động, 1 luôn bật, 2 luôn tắt
 static volatile BOOL               gRaining;
 static float                       gRain, gThrE = 0.0085f, gThrT = 0.20f;
 static id<MTLTexture>              gScratch, gDepthCopy, gSnap, gLast;
@@ -494,6 +497,49 @@ static void probeConsume(uint32_t idx) {
     else if (gRaining && !score && now - lastTrue > 3.0) { gRaining = NO; SSRLog(@"dò mưa: tạnh E=%.4f T=%.2f", eE, eT); }
 }
 
+#pragma mark - Mưa thật từ game (ScriptHookV)
+
+#define HASH_GET_RAIN_LEVEL 0x96695E368AD855F3ULL
+
+static void      (*shvRegister)(void *, void (*)(void));
+static void      (*shvWait)(uint32_t);
+static void      (*shvInit)(uint64_t);
+static uint64_t *(*shvCall)(void);
+static volatile BOOL gNativeRain;        // đã đọc được mưa từ game
+
+// chạy trên luồng script của game, nên gọi native ở đây là an toàn
+static void rainScript(void) {
+    for (;;) {
+        shvInit(HASH_GET_RAIN_LEVEL);
+        uint64_t *r = shvCall();
+        if (r) {
+            float level = *(float *)r;               // 0 = tạnh, >0 = đang mưa
+            BOOL now = level > 0.02f;
+            if (!gNativeRain || now != gRaining)
+                SSRLog(@"GET_RAIN_LEVEL=%.3f -> %@", level, now ? @"ĐANG MƯA" : @"không mưa");
+            gRaining = now;
+            gNativeRain = YES;
+        }
+        shvWait(200);
+    }
+}
+
+static void hookRain(void) {
+    static BOOL done;
+    if (done) return;
+    shvRegister = (void (*)(void *, void (*)(void)))dlsym(RTLD_DEFAULT, "scriptRegister");
+    shvWait     = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "scriptWait");
+    shvInit     = (void (*)(uint64_t))dlsym(RTLD_DEFAULT, "nativeInit");
+    shvCall     = (uint64_t *(*)(void))dlsym(RTLD_DEFAULT, "nativeCall");
+    if (!shvRegister || !shvWait || !shvInit || !shvCall) {
+        SSRLog(@"chưa thấy ScriptHookV, tạm dò mưa trên màn hình");
+        return;
+    }
+    done = YES;
+    shvRegister(&kDrawKey, rainScript);
+    SSRLog(@"đã đăng ký đọc mưa qua ScriptHookV");
+}
+
 #pragma mark - Cấu hình
 
 static BOOL gMapUserX;    // người dùng tự đặt mapleft/mapright thì giữ nguyên số đó
@@ -590,14 +636,14 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     NSProcessInfo *pi = NSProcessInfo.processInfo;
     if (pi.thermalState == NSProcessInfoThermalStateCritical) return;
 
-    // lên nhanh khi mưa, xuống chậm vì đường còn ướt một lúc
+    // lên nhanh khi mưa, tạnh thì tắt trong khoảng 3 giây
     static double lastT;
     double nowT = CACurrentMediaTime();
     float dt = lastT > 0 ? (float)MIN(0.1, nowT - lastT) : 0.016f;
     lastT = nowT;
     BOOL want = gRainMode == 1 || (gRainMode == 0 && gRaining);
-    gRain = want ? MIN(1.0f, gRain + dt / 1.5f) : MAX(0.0f, gRain - dt / 8.0f);
-    BOOL probe = gRainMode == 0 && gProbe != nil;
+    gRain = want ? MIN(1.0f, gRain + dt / 1.5f) : MAX(0.0f, gRain - dt / 3.0f);
+    BOOL probe = gRainMode == 0 && gProbe != nil && !gNativeRain;
     BOOL run = gRain > 0.001f || gCfg.debug != 0;
     if (!probe && !run) return;
 
@@ -621,7 +667,7 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         [pe setBuffer:gProbeBuf[idx] offset:0 atIndex:0];
         [pe dispatchThreadgroups:MTLSizeMake(12, 7, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [pe endEncoding];
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { probeConsume(idx); }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { if (!gNativeRain) probeConsume(idx); }];
     }
     if (!run) return;
 
@@ -716,13 +762,13 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v5 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v6 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {
     Class l = [CAMetalLayer class];
     swizzle(l, @selector(setFramebufferOnly:), (IMP)h_setFBO, (IMP *)&o_setFBO);
     swizzle(l, @selector(nextDrawable), (IMP)h_next, (IMP *)&o_next);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); hookRain(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); hookRain(); });
 }

@@ -1,5 +1,5 @@
-// SSR.m v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
-// v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
+// SSR.m v7: ưu tiên phản chiếu màu sơn xe trong vũng, giữ hiệu ứng khi mưa tạnh.
+// v7: nới bộ lọc sơn trung tính (đen/trắng/bạc), tăng vùng nhận xe gần và giảm ngưỡng mặt nạ vũng vừa phải.
 // Không phản chiếu mặt đường khô/nhám. rain=auto: dò vùng vũng trực tiếp từ ảnh, không tắt khi mưa ngừng.
 // Build: -fobjc-arc, framework Foundation UIKit Metal QuartzCore
 // Chỉnh lúc đang chơi: Documents/ssr.ini (mỗi dòng key=value), xem hàm reloadConfig.
@@ -161,7 +161,7 @@ float mapFade(float2 uv, constant Params &p) {
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
         bool onRoad = road > paint;
         // Chỉ xử lý vùng đường được nhận diện là vũng; không tạo phản chiếu trên đường khô.
-        float puddleMask = smoothstep(0.28f, 0.62f, puddle);
+        float puddleMask = smoothstep(0.22f, 0.54f, puddle);
         float rough = saturate(p.rough) * (1.0f - 0.35f * puddleMask) * (1.0f - 0.30f * puddleMask * min(p.carRefl, 1.0f));
 
         float3 R = reflect(V, N);
@@ -232,14 +232,16 @@ float mapFade(float2 uv, constant Params &p) {
             conf *= edge.x * edge.y;
             travel = length(viewPos(hitUV, hitL, p) - P);
 
-            // SSR không có material-ID của xe; dùng màu pixel tại điểm va chạm làm bộ lọc sơn.
-            // Ưu tiên màu sơn có sắc độ, loại bớt mặt đường/tường trung tính.
+            // SSR không có Material-ID: không được loại sơn đen/trắng/bạc chỉ vì ít bão hoà.
+            // Dùng bộ lọc mềm: màu có sắc độ được ưu tiên, màu trung tính vẫn được giữ lại.
             float3 target = src.sample(smp, hitUV, level(0.0f)).rgb;
-            float tMax = max(target.r, max(target.g, target.b));
+            float tMax = max(target.r, max(target.g, max(target.b, 0.0f)));
             float tMin = min(target.r, min(target.g, target.b));
             float targetSat = (tMax - tMin) / max(tMax, 1e-3f);
-            float paintTarget = smoothstep(0.07f, 0.22f, targetSat) *
-                                (1.0f - smoothstep(0.94f, 1.0f, luma(target)));
+            float targetLum = luma(target);
+            float chromaWeight = mix(0.62f, 1.0f, smoothstep(0.015f, 0.18f, targetSat));
+            float highlightGate = 1.0f - 0.45f * smoothstep(0.985f, 1.0f, targetLum);
+            float paintTarget = chromaWeight * highlightGate;
             conf *= paintTarget;
         }
         if (conf <= 0.01f) return;
@@ -275,9 +277,9 @@ float mapFade(float2 uv, constant Params &p) {
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
-        float nearObj = conf * (1.0f - smoothstep(3.0f, 11.0f, travel));
-        k += nearObj * (0.07f + 0.15f * smoothstep(0.15f, 0.55f, satR)) * (0.75f + 0.25f * film);
-        k += nearObj * puddle * p.carRefl * (0.06f + 0.18f * smoothstep(0.15f, 0.55f, satR));   // màu sơn trong vũng
+        float nearObj = conf * (1.0f - smoothstep(5.0f, 24.0f, travel));
+        k += nearObj * (0.12f + 0.22f * smoothstep(0.08f, 0.48f, satR)) * (0.80f + 0.20f * film);
+        k += nearObj * puddle * p.carRefl * (0.12f + 0.28f * smoothstep(0.08f, 0.48f, satR));   // tăng màu sơn xe trong vũng
         k *= road * puddleMask * conf;
 
         float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film));
@@ -725,7 +727,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v5 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v7 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

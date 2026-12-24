@@ -1,9 +1,10 @@
-// SSR.m v6: phản chiếu lúc mưa rõ hơn (vẫn còn hạt đường), chặn mảng đen trên đường.
-// v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
+// SSR.m v5: đường ướt đậm hơn, vũng có gợn (không thành gương), xe in màu rõ hơn.
 // v4: đường ướt NHÁM. Phản chiếu bị hạt đường xé vụn và nhoè dọc, không thành gương/nhựa bóng.
-// Không có giọt mưa. Mặc định bật theo thời tiết game; ssr.ini: rain=1 để luôn bật, rain=0 để tắt.
+// Không có giọt mưa. Mặc định luôn bật; ssr.ini: rain=auto để chỉ bật khi mưa.
 // Build: -fobjc-arc, framework Foundation UIKit Metal QuartzCore
 // Chỉnh lúc đang chơi: Documents/ssr.ini (mỗi dòng key=value), xem hàm reloadConfig.
+// Vũng nước neo trên mặt đường theo camera thật của game (qua ScriptHookV); không đọc được thì đoán qua hình như cũ.
+// gamecam=0 để tắt, camdelay=0..7 chỉnh nếu vũng bị trôi theo khi xoay camera.
 // debug=1 xem depth, debug=2 xem pháp tuyến, debug=3 xem mặt nạ (xanh lá = đường, đỏ = sơn, xanh dương = vũng).
 
 #import <Foundation/Foundation.h>
@@ -11,9 +12,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #include <dlfcn.h>
 #include <string.h>
-#import <os/lock.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -29,23 +30,27 @@ typedef struct {
     uint32_t reversedZ, steps, debug;
     float vpW, vpH;                  // vùng depth thật sự được vẽ (pixel)
     float intensity, roadMax, puddleMax, puddleAmount, darken, rough, blur, streak, paintMax, thickness, rain;
+    float mapL, mapR, mapT;          // khung mini map (uv), kéo xuống tới đáy màn hình
+    uint32_t hasCam;                 // 1 = đọc được camera của game
+    float camX, camY, camZ, rightX, rightY, rightZ, upX, upY, upZ, fwdX, fwdY, fwdZ;
 } SSRParams;
 
 static SSRParams gCfg = {
     .nearZ = 0.1f, .farZ = 1000.0f,
-    .intensity = 2.4f,
-    .roadMax = 0.50f,                // trần phản chiếu của đường nhám
-    .puddleMax = 0.62f,              // trần trong vũng, vẫn thấp để không thành gương
+    .intensity = 1.6f,
+    .roadMax = 0.27f,                // trần phản chiếu của đường nhám
+    .puddleMax = 0.44f,              // trần trong vũng, vẫn thấp để không thành gương
     .puddleAmount = 0.32f,
-    .darken = 0.22f,
-    .rough = 0.45f,                  // 0 = bóng, 1 = rất nhám
-    .blur = 0.55f,
-    .streak = 1.6f,
+    .darken = 0.20f,
+    .rough = 0.8f,                   // 0 = bóng, 1 = rất nhám
+    .blur = 1.15f,
+    .streak = 3.0f,
     .paintMax = 0.30f,
     .thickness = 0.25f,
+    .mapL = 0.06f, .mapR = 0.29f, .mapT = 0.775f,
 };
 static float    gFov = 55.0f;
-static uint32_t gSteps = 48;
+static uint32_t gSteps = 40;
 
 #define SSR_MSL(...) @#__VA_ARGS__
 
@@ -56,10 +61,30 @@ static NSString *shaderSource(void) {
         uint reversedZ; uint steps; uint debug;
         float vpW; float vpH;
         float intensity; float roadMax; float puddleMax; float puddleAmount; float darken; float rough; float blur; float streak; float paintMax; float thickness; float rain;
+        float mapL; float mapR; float mapT;
+        uint hasCam;
+        float camX; float camY; float camZ; float rightX; float rightY; float rightZ; float upX; float upY; float upZ; float fwdX; float fwdY; float fwdZ;
     };
     constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
 
     float luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+
+    float hash12(float2 v) {
+        float3 q = fract(float3(v.x, v.y, v.x) * 0.1031f);
+        q += dot(q, float3(q.y, q.z, q.x) + 33.33f);
+        return fract((q.x + q.y) * q.z);
+    }
+    float vnoise(float2 v) {
+        float2 i = floor(v);
+        float2 f = fract(v);
+        f = f * f * (3.0f - 2.0f * f);
+        return mix(mix(hash12(i), hash12(i + float2(1.0f, 0.0f)), f.x),
+                   mix(hash12(i + float2(0.0f, 1.0f)), hash12(i + float2(1.0f, 1.0f)), f.x), f.y);
+    }
+    // hướng trong hệ camera -> hệ thế giới của game (Z là trời)
+    float3 toWorld(float3 v, constant Params &p) {
+        return float3(p.rightX, p.rightY, p.rightZ) * v.x + float3(p.upX, p.upY, p.upZ) * v.y - float3(p.fwdX, p.fwdY, p.fwdZ) * v.z;
+    }
 
     float linDepth(float z, constant Params &p) {
         float zz = (p.reversedZ != 0u) ? (1.0f - z) : z;
@@ -94,6 +119,7 @@ static NSString *shaderSource(void) {
         if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
         float2 size = float2(src.get_width(), src.get_height());
         float2 uv = (float2(gid) + 0.5f) / size;
+        if (uv.x > p.mapL && uv.x < p.mapR && uv.y > p.mapT) return;   // chừa mini map
         float z0 = rawDepth(dep, uv, p);
         if (isSky(z0, p)) return;
         float L0 = linDepth(z0, p);
@@ -119,11 +145,12 @@ static NSString *shaderSource(void) {
         float4 base = src.read(gid);
         float lum = luma(base.rgb);
         float mx = max(base.r, max(base.g, base.b));
-        float sat = (mx - min(base.r, min(base.g, base.b))) / max(mx, 1e-3f);
-        float flatK = smoothstep(0.72f, 0.90f, N.y);
+        float sat = (mx - min(base.r, min(base.g, base.b))) / max(mx, 0.25f);   // đường tối ám xanh không bị coi là vật có màu
+        float upness = (p.hasCam != 0u) ? toWorld(N, p).z : N.y;      // nhìn chúi xuống vẫn nhận đúng mặt đường
+        float flatK = smoothstep(0.72f, 0.90f, upness);
         float road = flatK * (1.0f - smoothstep(0.30f, 0.55f, sat)) * (1.0f - smoothstep(0.55f, 0.80f, lum))
                    * (1.0f - smoothstep(35.0f, 80.0f, L0));
-        float paint = (1.0f - flatK) * smoothstep(-0.2f, 0.1f, N.y) * (1.0f - smoothstep(16.0f, 32.0f, L0))
+        float paint = (1.0f - flatK) * smoothstep(-0.2f, 0.1f, upness) * (1.0f - smoothstep(16.0f, 32.0f, L0))
                     * smoothstep(0.02f, 0.10f, sat + lum) * step(0.001f, p.paintMax);
         if (road + paint < 0.01f) return;
         float top = float(src.get_num_mip_levels() - 1u);
@@ -138,10 +165,34 @@ static NSString *shaderSource(void) {
             luma(src.sample(smp, uv + float2(0.0f, tx.y), level(0.0f)).rgb) - luma(src.sample(smp, uv - float2(0.0f, tx.y), level(0.0f)).rgb));
         grad = clamp(grad / (avg + 0.08f), float2(-1.0f), float2(1.0f));
 
-        float wide = luma(src.sample(smp, uv, level(min(4.0f, top))).rgb);
-        float wider = luma(src.sample(smp, uv, level(min(7.0f, top))).rgb);
-        float dark = (wider - wide) / (wider + 0.03f);
-        float puddle = smoothstep(0.05f, 0.35f, dark + (p.puddleAmount - 0.35f) * 0.8f);
+        float puddle;
+        if (p.hasCam != 0u) {
+            // vũng gắn với toạ độ thế giới: xe chạy qua, camera xoay thì vũng vẫn ở yên
+            float3 W = float3(p.camX, p.camY, p.camZ) + toWorld(P, p);
+            float pn = 0.70f * vnoise(W.xy * 0.22f) + 0.30f * vnoise(W.xy * 0.80f);
+            float th = 0.78f - 0.60f * p.puddleAmount;
+            puddle = smoothstep(th, th + 0.07f, pn);
+        } else {
+            float wide = luma(src.sample(smp, uv, level(min(4.0f, top))).rgb);
+            // độ sáng xung quanh: chỉ lấy điểm nằm trên mặt đường, để màu xe không làm vũng biến mất
+            float around = wide;
+            float n_around = 1.0f;
+            for (int i = 0; i < 12; ++i) {
+                float ang = float(i) * 0.5235988f;
+                float rr = (i % 2 == 0) ? 0.05f : 0.10f;
+                float2 q = uv + float2(cos(ang) / p.aspect, sin(ang)) * rr;
+                if (q.x < 0.0f || q.x > 1.0f || q.y < 0.0f || q.y > 1.0f) continue;
+                float zq = rawDepth(dep, q, p);
+                if (isSky(zq, p)) continue;
+                float3 Q = viewPos(q, linDepth(zq, p), p);
+                if (abs(dot(Q - P, N)) > 0.12f + 0.01f * L0) continue;
+                around += luma(src.sample(smp, q, level(min(4.0f, top))).rgb);
+                n_around += 1.0f;
+            }
+            float wider = around / n_around;
+            float dark = (wider - wide) / (wider + 0.03f);
+            puddle = smoothstep(0.05f, 0.35f, dark + (p.puddleAmount - 0.35f) * 0.8f);
+        }
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
         bool onRoad = road > paint;
         float rough = saturate(p.rough) * (1.0f - 0.35f * puddle);
@@ -171,6 +222,8 @@ static NSString *shaderSource(void) {
         float2 hitUV = float2(0.0f);
         float conf = 0.0f;
         float hitL = 0.0f;
+        float2 underUV = float2(0.0f);
+        bool under = false;
         for (uint i = 0u; i < p.steps; ++i) {
             float f = (float(i) + 0.5f + jit * 0.5f) / float(p.steps);
             float s = sMax * f * (0.35f + 0.65f * f);
@@ -192,8 +245,19 @@ static NSString *shaderSource(void) {
                 conf = 1.0f - smoothstep(thick * 0.6f, thick * 1.5f, fd);
                 if (conf > 0.01f) break;
             }
+            // tia chui ra sau một vật cao hơn mặt đường (gầm xe): nhớ lại để dùng khi không trúng gì
+            if (!under && onRoad && !isSky(z, p) && diff >= thick && diff < 2.5f &&
+                dot(viewPos(q, linDepth(z, p), p) - P, N) > 0.2f) { under = true; underUV = q; }
             prevS = s;
             prevL = L;
+        }
+
+        float shade = 1.0f;
+        if (conf <= 0.01f && under) {
+            hitUV = underUV;
+            hitL = linDepth(rawDepth(dep, underUV, p), p);
+            conf = 0.75f;
+            shade = 0.6f;          // gầm xe tối hơn thân xe
         }
 
         float travel = 20.0f;
@@ -222,22 +286,20 @@ static NSString *shaderSource(void) {
                 sum += src.sample(smp, hitUV + (o + wobble) / size, level(lod)).rgb * w;
                 ws += w;
             }
-            refl = mix(sky, sum / ws, conf);
+            refl = mix(sky, shade * sum / ws, conf);
         }
         // xa thì nhạt màu; gần (xe) giữ nguyên màu sơn
         refl = mix(float3(luma(refl)), refl, mix(1.0f, 0.7f, smoothstep(2.0f, 12.0f, travel)));
 
         float cosT = saturate(dot(N, -V));
         float fres = pow(1.0f - cosT, 5.0f);
-        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.10f, mix(p.roadMax, p.puddleMax, puddle));
+        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(p.roadMax, p.puddleMax, puddle));
         k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), rough), 1.0f, puddle);   // đá lì, khe ướt bóng
-        k *= mix(0.55f * film, 1.0f / (1.0f + 0.02f * travel), conf);          // không trúng gì thì ánh trời nhẹ
+        k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
         float nearObj = conf * (1.0f - smoothstep(3.0f, 11.0f, travel));
         k += nearObj * (0.07f + 0.15f * smoothstep(0.15f, 0.55f, satR)) * (0.75f + 0.25f * film);
-        // tường trắng, trời sáng: giảm bớt để đường không thành tấm gương trắng (đèn màu giữ nguyên)
-        k *= mix(1.0f, 0.60f, smoothstep(0.45f, 0.80f, luma(refl)) * (1.0f - smoothstep(0.15f, 0.55f, satR)));
         k *= road * p.rain;
 
         float3 col = base.rgb * (1.0f - p.darken * road * p.rain * (0.6f + 0.4f * film));
@@ -246,10 +308,6 @@ static NSString *shaderSource(void) {
         col += refl * bright * film * k * conf;                               // đèn thành vệt lấm tấm
         float paintK = min((0.10f + 0.90f * fres) * p.intensity, p.paintMax) * conf * paint * p.rain;
         col = mix(col, refl, saturate(paintK));
-        // đường không được tối hơn 72% màu gốc: khi chạy nhanh depth lệch hoặc tia trúng vật tối cũng không thành mảng đen
-        float low = lum * 0.72f;
-        float now = luma(col);
-        if (onRoad && now < low) col = mix(col, base.rgb, saturate((low - now) / max(lum - now, 1e-4f)));
         dst.write(float4(col, base.a), gid);
     }
 
@@ -307,7 +365,7 @@ typedef struct {
 static id<MTLDevice>               gDev;
 static id<MTLComputePipelineState> gPSO, gProbe;
 static id<MTLBuffer>               gProbeBuf[3];
-static int                         gRainMode = 0;             // 0 theo thời tiết, 1 luôn bật, 2 luôn tắt
+static int                         gRainMode = 1;             // 0 tự động, 1 luôn bật, 2 luôn tắt
 static volatile BOOL               gRaining;
 static float                       gRain, gThrE = 0.0085f, gThrT = 0.20f;
 static id<MTLTexture>              gScratch, gDepthCopy, gSnap, gLast;
@@ -432,32 +490,61 @@ static id h_rce(id self, SEL _c, MTLRenderPassDescriptor *d) {
     return enc;
 }
 
-#pragma mark - Thời tiết thật của game (qua ScriptHookV)
+#pragma mark - Camera của game (qua ScriptHookV)
 
-// Hàm GET_RAIN_LEVEL của game: 0 = tạnh, càng lớn mưa càng to. Chỉ gọi được từ bên trong script.
-#define HASH_GET_RAIN_LEVEL 0x96695E368AD855F3ULL
+#define HASH_CAM_COORD 0xA200EB1EE790F448ULL
+#define HASH_CAM_ROT   0x5B4E4C817FCC2DFBULL
+#define HASH_CAM_FOV   0x80EC114669DAEFF4ULL
+#define HASH_CAM_NEAR  0xD0082607100D7193ULL
+#define HASH_CAM_FAR   0xDFC8CBC606FDB0FCULL
+#define CAM_RING 8
+
+typedef struct { float pos[3], rot[3], fov, nearZ, farZ; double time; } CamSample;
+
 static void      (*sRegister)(void *, void (*)(void));
 static void      (*sWait)(uint32_t);
 static void      (*sInit)(uint64_t);
+static void      (*sPush)(uint64_t);
 static uint64_t *(*sCall)(void);
-static volatile float gGameRain = -1.0f;          // -1 = chưa đọc được từ game
+static CamSample  gCam[CAM_RING];
+static uint32_t   gCamHead;
+static os_unfair_lock gCamLock = OS_UNFAIR_LOCK_INIT;
+static int        gUseCam = 1, gCamDelay = 1;
 
-static void weatherScript(void) {
-    int wet = -1;
-    for (;;) {
-        sInit(HASH_GET_RAIN_LEVEL);
-        const uint64_t *r = sCall();
-        float v = 0.0f;
-        if (r) memcpy(&v, r, sizeof(v));
-        gGameRain = MAX(0.0f, MIN(1.0f, v));
-        int now = gGameRain > 0.02f;
-        if (now != wet) { wet = now; @autoreleasepool { SSRLog(@"thời tiết game: %@ (mức %.2f)", now ? @"MƯA" : @"tạnh", gGameRain); } }
-        sWait(200);
+static float nativeFloat(uint64_t hash) {
+    sInit(hash);
+    const uint64_t *r = sCall();
+    float v = 0;
+    if (r) memcpy(&v, r, sizeof(v));
+    return v;
+}
+static void nativeVec(uint64_t hash, BOOL withOrder, float out[3]) {
+    sInit(hash);
+    if (withOrder) sPush(2);
+    const uint64_t *r = sCall();
+    for (int i = 0; i < 3; i++) {
+        out[i] = 0;
+        if (r) memcpy(&out[i], &r[i], sizeof(float));
     }
 }
-
+static void cameraScript(void) {
+    for (;;) {
+        CamSample c;
+        nativeVec(HASH_CAM_COORD, NO, c.pos);
+        nativeVec(HASH_CAM_ROT, YES, c.rot);
+        c.fov = nativeFloat(HASH_CAM_FOV);
+        c.nearZ = nativeFloat(HASH_CAM_NEAR);
+        c.farZ = nativeFloat(HASH_CAM_FAR);
+        c.time = CACurrentMediaTime();
+        os_unfair_lock_lock(&gCamLock);
+        gCamHead = (gCamHead + 1) % CAM_RING;
+        gCam[gCamHead] = c;
+        os_unfair_lock_unlock(&gCamLock);
+        sWait(0);
+    }
+}
 // Gọi lại được nhiều lần: ScriptHookV có thể nạp sau file này.
-static void hookWeather(void) {
+static void hookCamera(void) {
     static BOOL done;
     if (done) return;
     void *h = dlopen("@rpath/ScriptHookV.dylib", RTLD_NOLOAD | RTLD_NOW);
@@ -465,14 +552,47 @@ static void hookWeather(void) {
     sRegister = (void (*)(void *, void (*)(void)))dlsym(h, "scriptRegister");
     sWait = (void (*)(uint32_t))dlsym(h, "scriptWait");
     sInit = (void (*)(uint64_t))dlsym(h, "nativeInit");
+    sPush = (void (*)(uint64_t))dlsym(h, "nativePush64");
     sCall = (uint64_t *(*)(void))dlsym(h, "nativeCall");
-    if (!sRegister || !sWait || !sInit || !sCall) return;
+    if (!sRegister || !sWait || !sInit || !sPush || !sCall) return;
     done = YES;
-    sRegister((void *)&gGameRain, weatherScript);
-    SSRLog(@"đã nối ScriptHookV để đọc thời tiết");
+    sRegister((void *)&gCam, cameraScript);
+    SSRLog(@"đã nối ScriptHookV để đọc camera");
+}
+static void applyCamera(SSRParams *p) {
+    p->hasCam = 0;
+    if (!gUseCam) return;
+    os_unfair_lock_lock(&gCamLock);
+    CamSample c = gCam[(gCamHead + CAM_RING - (uint32_t)gCamDelay) % CAM_RING];
+    os_unfair_lock_unlock(&gCamLock);
+    // số vô lý hoặc đã cũ thì bỏ, quay về cách đoán qua hình
+    if (CACurrentMediaTime() - c.time > 0.5 || !(c.fov > 10 && c.fov < 130) ||
+        !(c.nearZ > 0.01f && c.nearZ < 2.0f && c.farZ > 50.0f) ||
+        (c.pos[0] == 0 && c.pos[1] == 0 && c.pos[2] == 0)) return;
+    const float k = (float)M_PI / 180.0f;
+    float sx = sinf(c.rot[0] * k), cx = cosf(c.rot[0] * k);   // ngóc / chúi
+    float sy = sinf(c.rot[1] * k), cy = cosf(c.rot[1] * k);   // nghiêng
+    float sz = sinf(c.rot[2] * k), cz = cosf(c.rot[2] * k);   // hướng
+    float fwd[3]   = { -sz * cx, cz * cx, sx };
+    float right[3] = { cz, sz, 0 };
+    float up[3]    = { sz * sx, -cz * sx, cx };
+    p->rightX = right[0] * cy - up[0] * sy;
+    p->rightY = right[1] * cy - up[1] * sy;
+    p->rightZ = right[2] * cy - up[2] * sy;
+    p->upX = up[0] * cy + right[0] * sy;
+    p->upY = up[1] * cy + right[1] * sy;
+    p->upZ = up[2] * cy + right[2] * sy;
+    p->fwdX = fwd[0]; p->fwdY = fwd[1]; p->fwdZ = fwd[2];
+    p->camX = c.pos[0]; p->camY = c.pos[1]; p->camZ = c.pos[2];
+    p->nearZ = c.nearZ;
+    p->farZ = c.farZ;
+    p->tanHalfFovY = tanf(c.fov * k * 0.5f);
+    p->hasCam = 1;
+    static BOOL logged;
+    if (!logged) { logged = YES; SSRLog(@"camera game: fov=%.1f near=%.3f far=%.0f", c.fov, c.nearZ, c.farZ); }
 }
 
-#pragma mark - Dò mưa (chỉ dùng khi không đọc được thời tiết game)
+#pragma mark - Dò mưa
 
 #define PROBE_N (96 * 54)
 
@@ -533,6 +653,11 @@ static void reloadConfig(void) {
         else if ([k isEqualToString:@"auto_e"]) gThrE = v;
         else if ([k isEqualToString:@"auto_t"]) gThrT = v;
         else if ([k isEqualToString:@"thickness"]) gCfg.thickness = v;
+        else if ([k isEqualToString:@"mapleft"]) gCfg.mapL = v;
+        else if ([k isEqualToString:@"mapright"]) gCfg.mapR = v;
+        else if ([k isEqualToString:@"maptop"]) gCfg.mapT = v;
+        else if ([k isEqualToString:@"gamecam"]) gUseCam = v > 0.5f;
+        else if ([k isEqualToString:@"camdelay"]) gCamDelay = (int)MAX(0.0f, MIN(7.0f, v));
         else if ([k isEqualToString:@"fov"]) gFov = MAX(20.0f, MIN(110.0f, v));
         else if ([k isEqualToString:@"steps"]) gSteps = (uint32_t)MAX(8.0f, MIN(96.0f, v));
         else if ([k isEqualToString:@"debug"]) gCfg.debug = (uint32_t)MAX(0.0f, v);
@@ -558,7 +683,7 @@ static int chooseDepth(void) {
 
 static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     gFrame++;
-    if (gFrame % 120 == 1) { reloadConfig(); hookWeather(); }
+    if (gFrame % 120 == 1) { reloadConfig(); hookCamera(); }
 
     id<MTLTexture> depth = nil;
     CandInfo info = {0};
@@ -598,10 +723,9 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     double nowT = CACurrentMediaTime();
     float dt = lastT > 0 ? (float)MIN(0.1, nowT - lastT) : 0.016f;
     lastT = nowT;
-    float level = gGameRain;                      // ưu tiên thời tiết game, không có mới đoán qua hình
-    BOOL want = gRainMode == 1 || (gRainMode == 0 && (level >= 0.0f ? level > 0.02f : gRaining));
+    BOOL want = gRainMode == 1 || (gRainMode == 0 && gRaining);
     gRain = want ? MIN(1.0f, gRain + dt / 1.5f) : MAX(0.0f, gRain - dt / 8.0f);
-    BOOL probe = gRainMode == 0 && level < 0.0f && gProbe != nil;
+    BOOL probe = gRainMode == 0 && gProbe != nil;
     BOOL run = gRain > 0.001f || gCfg.debug != 0;
     if (!probe && !run) return;
 
@@ -642,6 +766,7 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     p.steps = (pi.lowPowerModeEnabled || pi.thermalState == NSProcessInfoThermalStateSerious) ? MAX(gSteps / 2, 8u) : gSteps;
     p.vpW = info.vpW > 0 ? MIN(info.vpW, (float)depth.width) : depth.width;
     p.vpH = info.vpH > 0 ? MIN(info.vpH, (float)depth.height) : depth.height;
+    applyCamera(&p);
 
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce setComputePipelineState:gPSO];

@@ -1,4 +1,4 @@
-// SSR.m v9: sửa mảng đen dưới gầm xe (bóng gầm không còn bị tính là vũng, bỏ phần đoán gầm).
+// SSR.m v10: tăng độ rõ phản chiếu xe khi mưa, giữ lọc chống đốm màu lúc khô; sửa mảng đen dưới gầm xe (bóng gầm không còn bị tính là vũng, bỏ phần đoán gầm).
 // SSR.m v8: đang mưa thì cả mặt đường ướt in màu sơn xe ở gần (đọc thời tiết thật qua ScriptHookV),
 // tạnh rồi đường khô dần khoảng 90 giây, sau đó chỉ còn vũng. ssr.ini: car=0..2 chỉnh độ rõ sơn xe.
 // SSR.m v7: ưu tiên phản chiếu màu sơn xe trong vũng, giữ hiệu ứng khi mưa tạnh.
@@ -37,18 +37,18 @@ typedef struct {
 
 static SSRParams gCfg = {
     .nearZ = 0.1f, .farZ = 1000.0f,
-    .intensity = 1.6f,
-    .roadMax = 0.27f,                // trần phản chiếu của đường nhám
-    .puddleMax = 0.32f,              // trần trong vũng, vẫn thấp để không thành gương
+    .intensity = 1.75f,
+    .roadMax = 0.34f,                // trần phản chiếu của đường nhám
+    .puddleMax = 0.36f,              // trần trong vũng, vẫn thấp để không thành gương
     .puddleAmount = 0.27f,
     .darken = 0.20f,
-    .rough = 0.8f,                   // 0 = bóng, 1 = rất nhám
-    .blur = 1.15f,
+    .rough = 0.68f,                   // 0 = bóng, 1 = rất nhám
+    .blur = 0.95f,
     .streak = 3.0f,
     .paintMax = 0.30f,
     .thickness = 0.25f,
     .mapL = 0.087f, .mapR = 0.207f, .mapT = 0.81f,
-    .carRefl = 0.65f,
+    .carRefl = 1.05f,
 };
 static float    gFov = 55.0f;
 static uint32_t gSteps = 40;
@@ -194,7 +194,9 @@ float mapFade(float2 uv, constant Params &p) {
             }
             puddleMask *= 1.0f - cover;
         }
+        // Màng nước khi mưa làm phản chiếu vật gần gọn và rõ hơn; vũng thật vẫn giữ độ bóng riêng.
         float rough = saturate(p.rough) * (1.0f - 0.35f * puddleMask) * (1.0f - 0.30f * puddleMask * min(p.carRefl, 1.0f));
+        rough *= 1.0f - 0.28f * saturate(p.rain) * min(p.carRefl, 1.0f);
 
         if (road < 0.01f || (puddleMask < 0.001f && wet < 0.001f)) return;   // Chỉ bỏ qua khi không mưa và cũng không còn vũng.
 
@@ -262,6 +264,9 @@ float mapFade(float2 uv, constant Params &p) {
             float targetSat = (tMax - tMin) / max(tMax, 1e-3f);
             float targetLum = luma(target);
             float chromaWeight = mix(0.75f, 0.20f, smoothstep(0.12f, 0.45f, targetSat));
+            // Khi mưa, giữ lại sắc độ sơn xe để màu xe hiện rõ hơn trong phản chiếu.
+            // Khi khô, vẫn dùng bộ lọc cũ để tránh đốm màu giả trên đường.
+            chromaWeight = mix(chromaWeight, 1.0f, saturate(p.rain) * 0.70f);
             float highlightGate = 1.0f - 0.45f * smoothstep(0.985f, 1.0f, targetLum);
             float paintTarget = chromaWeight * highlightGate;
             conf *= paintTarget;

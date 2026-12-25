@@ -165,8 +165,8 @@ float mapFade(float2 uv, constant Params &p) {
         float puddle = smoothstep(0.05f, 0.35f, dark + (p.puddleAmount - 0.35f) * 0.8f);
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
         bool onRoad = road > paint;
-        float wet = saturate(p.rain) * min(p.carRefl, 1.5f);                 // độ ướt do mưa (0 = khô)
-        // Chỉ xử lý vùng đường được nhận diện là vũng; không tạo phản chiếu trên đường khô.
+        float wet = saturate(p.rain) * min(p.carRefl, 1.5f);                 // Khi đang mưa: cho phép phản chiếu trên mặt đường ướt, không cần có vũng.
+        // Khi tạnh mưa: wet = 0; puddleMask vẫn hoạt động nếu vũng nước còn nhìn thấy.
         float puddleMask = smoothstep(0.22f, 0.54f, puddle);
         // nền ngay dưới xe/vật thấp: tối là do bóng chứ không phải vũng nước
         if (puddleMask > 0.001f) {
@@ -181,7 +181,7 @@ float mapFade(float2 uv, constant Params &p) {
         }
         float rough = saturate(p.rough) * (1.0f - 0.35f * puddleMask) * (1.0f - 0.30f * puddleMask * min(p.carRefl, 1.0f));
 
-        if (road < 0.01f || (puddleMask < 0.001f && wet < 0.001f)) return;   // khô và không có vũng: khỏi dò tia
+        if (road < 0.01f || (puddleMask < 0.001f && wet < 0.001f)) return;   // Chỉ bỏ qua khi không mưa và cũng không còn vũng.
 
         float3 R = reflect(V, N);
         float3 O = P + N * (0.015f + 0.004f * L0);
@@ -287,7 +287,8 @@ float mapFade(float2 uv, constant Params &p) {
         float nearObj = conf * (1.0f - smoothstep(5.0f, 24.0f, travel));
         k += nearObj * (0.12f + 0.22f * smoothstep(0.08f, 0.48f, satR)) * (0.80f + 0.20f * film);
         k += nearObj * puddle * p.carRefl * (0.12f + 0.28f * smoothstep(0.08f, 0.48f, satR));   // tăng màu sơn xe trong vũng
-        // vũng: như cũ. Đường ướt do mưa: chỉ thêm chỗ tia trúng vật ở gần (xe), đường xa không thành gương
+        // Đang mưa: có thể phản chiếu vật gần trên đường ướt dù chưa nhận diện vũng.
+        // Tạnh mưa: wetCar = 0, nhưng puddleMask vẫn giữ phản chiếu ở các vũng còn tồn tại.
         float wetCar = saturate(wet * nearObj * (0.65f + 0.35f * film));
         k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf);
         k *= smoothstep(0.20f, 0.90f, travel);                 // trúng ngay sát mặt đường là gầm/lốp: không in

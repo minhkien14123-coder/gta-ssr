@@ -1,3 +1,4 @@
+// SSR.m v9: sửa mảng đen dưới gầm xe (bóng gầm không còn bị tính là vũng, bỏ phần đoán gầm).
 // SSR.m v8: đang mưa thì cả mặt đường ướt in màu sơn xe ở gần (đọc thời tiết thật qua ScriptHookV),
 // tạnh rồi đường khô dần khoảng 90 giây, sau đó chỉ còn vũng. ssr.ini: car=0..2 chỉnh độ rõ sơn xe.
 // SSR.m v7: ưu tiên phản chiếu màu sơn xe trong vũng, giữ hiệu ứng khi mưa tạnh.
@@ -167,6 +168,17 @@ float mapFade(float2 uv, constant Params &p) {
         float wet = saturate(p.rain) * min(p.carRefl, 1.5f);                 // độ ướt do mưa (0 = khô)
         // Chỉ xử lý vùng đường được nhận diện là vũng; không tạo phản chiếu trên đường khô.
         float puddleMask = smoothstep(0.22f, 0.54f, puddle);
+        // nền ngay dưới xe/vật thấp: tối là do bóng chứ không phải vũng nước
+        if (puddleMask > 0.001f) {
+            float cover = 0.0f;
+            for (int j = 1; j <= 8; ++j) {
+                float2 qu = uv - float2(0.0f, float(j) * 0.016f);
+                if (qu.y <= 0.0f) break;
+                float3 D = posAt(dep, qu, p) - P;
+                cover = max(cover, smoothstep(0.06f, 0.20f, dot(D, N)) * (1.0f - smoothstep(0.8f, 1.4f, length(D))));
+            }
+            puddleMask *= 1.0f - cover;
+        }
         float rough = saturate(p.rough) * (1.0f - 0.35f * puddleMask) * (1.0f - 0.30f * puddleMask * min(p.carRefl, 1.0f));
 
         if (road < 0.01f || (puddleMask < 0.001f && wet < 0.001f)) return;   // khô và không có vũng: khỏi dò tia
@@ -196,8 +208,6 @@ float mapFade(float2 uv, constant Params &p) {
         float2 hitUV = float2(0.0f);
         float conf = 0.0f;
         float hitL = 0.0f;
-        float2 underUV = float2(0.0f);
-        bool under = false;
         for (uint i = 0u; i < p.steps; ++i) {
             float f = (float(i) + 0.5f + jit * 0.5f) / float(p.steps);
             float s = sMax * f * (0.35f + 0.65f * f);
@@ -219,18 +229,8 @@ float mapFade(float2 uv, constant Params &p) {
                 conf = 1.0f - smoothstep(thick * 0.6f, thick * 1.5f, fd);
                 if (conf > 0.01f) break;
             }
-            if (!under && onRoad && max(puddleMask, wet * 0.8f) > 0.45f && p.carRefl > 0.0f && !isSky(z, p) && diff >= thick && diff < 2.5f &&
-                dot(viewPos(q, linDepth(z, p), p) - P, N) > 0.2f) { under = true; underUV = q; }
             prevS = s;
             prevL = L;
-        }
-
-        float shade = 1.0f;
-        if (conf <= 0.01f && under) {
-            hitUV = underUV;
-            hitL = linDepth(rawDepth(dep, underUV, p), p);
-            conf = 0.7f * max(puddle, saturate(wet) * 0.7f) * min(p.carRefl, 1.0f);
-            shade = 0.65f;                                   // gầm xe tối hơn thân xe
         }
 
         float travel = 20.0f;
@@ -272,7 +272,7 @@ float mapFade(float2 uv, constant Params &p) {
                 sum += src.sample(smp, hitUV + (o + wobble) / size, level(lod)).rgb * w;
                 ws += w;
             }
-            refl = mix(sky, shade * sum / ws, conf);
+            refl = mix(sky, sum / ws, conf);
         }
         // xa thì nhạt màu; gần (xe) giữ nguyên màu sơn
         refl = mix(float3(luma(refl)), refl, mix(1.0f, 0.7f, smoothstep(2.0f, 12.0f, travel)));
@@ -290,6 +290,7 @@ float mapFade(float2 uv, constant Params &p) {
         // vũng: như cũ. Đường ướt do mưa: chỉ thêm chỗ tia trúng vật ở gần (xe), đường xa không thành gương
         float wetCar = saturate(wet * nearObj * (0.65f + 0.35f * film));
         k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf);
+        k *= smoothstep(0.20f, 0.90f, travel);                 // trúng ngay sát mặt đường là gầm/lốp: không in
 
         float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film));
         col = mix(col, refl, saturate(k));
@@ -778,7 +779,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v8 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v9 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

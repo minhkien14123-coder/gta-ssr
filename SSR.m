@@ -261,7 +261,7 @@ float mapFade(float2 uv, constant Params &p) {
             float tMin = min(target.r, min(target.g, target.b));
             float targetSat = (tMax - tMin) / max(tMax, 1e-3f);
             float targetLum = luma(target);
-            float chromaWeight = mix(0.62f, 1.0f, smoothstep(0.015f, 0.18f, targetSat));
+            float chromaWeight = mix(0.75f, 0.20f, smoothstep(0.12f, 0.45f, targetSat));
             float highlightGate = 1.0f - 0.45f * smoothstep(0.985f, 1.0f, targetLum);
             float paintTarget = chromaWeight * highlightGate;
             conf *= paintTarget;
@@ -300,18 +300,21 @@ float mapFade(float2 uv, constant Params &p) {
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
         float nearObj = conf * (1.0f - smoothstep(5.0f, 24.0f, travel));
-        k += nearObj * (0.12f + 0.22f * smoothstep(0.08f, 0.48f, satR)) * (0.80f + 0.20f * film);
-        k += nearObj * puddle * p.carRefl * (0.08f + 0.18f * smoothstep(0.08f, 0.48f, satR));   // tăng màu sơn xe trong vũng
+        // No extra near-object boost: avoid isolated car-color patches on slopes.
+        // Keep the base reflection only; suppress strongly saturated hits outside rain.
         // Đang mưa: có thể phản chiếu vật gần trên đường ướt dù chưa nhận diện vũng.
         // Tạnh mưa: wetCar = 0, nhưng puddleMask vẫn giữ phản chiếu ở các vũng còn tồn tại.
         float wetCar = saturate(wet * nearObj * (0.65f + 0.35f * film));
         k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf);
+        // Saturated hits on dry road are unreliable without material IDs.
+        float colorGate = 1.0f - smoothstep(0.12f, 0.45f, satR);
+        k *= mix(0.10f + 0.90f * colorGate, 1.0f, saturate(p.rain) * 0.65f);
         k *= smoothstep(0.20f, 0.90f, travel);                 // trúng ngay sát mặt đường là gầm/lốp: không in
 
         float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film));
         col = mix(col, refl, saturate(k));
         float bright = smoothstep(0.70f, 1.0f, max(refl.r, max(refl.g, refl.b)));
-        col += refl * bright * film * k * conf;                               // đèn thành vệt lấm tấm
+        col += refl * bright * film * k * conf * (1.0f - satR);                               // đèn thành vệt lấm tấm
         // Không phủ SSR trực tiếp lên thân xe; chỉ lấy màu sơn làm ảnh phản chiếu trong vũng.
         dst.write(float4(col, base.a), gid);
     }

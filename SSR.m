@@ -1,3 +1,4 @@
+// SSR.m v11: vũng nước mưa in được nhà cửa, cây cối ở xa (ssr.ini: city=0..2, mặc định 1).
 // SSR.m v10: tăng độ rõ phản chiếu xe khi mưa, giữ lọc chống đốm màu lúc khô; sửa mảng đen dưới gầm xe (bóng gầm không còn bị tính là vũng, bỏ phần đoán gầm).
 // SSR.m v8: đang mưa thì cả mặt đường ướt in màu sơn xe ở gần (đọc thời tiết thật qua ScriptHookV),
 // tạnh rồi đường khô dần khoảng 90 giây, sau đó chỉ còn vũng. ssr.ini: car=0..2 chỉnh độ rõ sơn xe.
@@ -33,6 +34,7 @@ typedef struct {
     float intensity, roadMax, puddleMax, puddleAmount, darken, rough, blur, streak, paintMax, thickness, rain;
     float mapL, mapR, mapT;          // khung mini map (uv), kéo xuống tới đáy màn hình
     float carRefl;                   // độ rõ của sơn xe in xuống vũng nước (0 = tắt phần thêm)
+    float cityRefl;                  // độ rõ nhà cửa/cây cối trong vũng (0 = tắt)
 } SSRParams;
 
 static SSRParams gCfg = {
@@ -49,6 +51,7 @@ static SSRParams gCfg = {
     .thickness = 0.25f,
     .mapL = 0.0f, .mapR = 0.0f, .mapT = 1.0f,
     .carRefl = 1.05f,
+    .cityRefl = 1.0f,
 };
 static float    gFov = 55.0f;
 static uint32_t gSteps = 40;
@@ -62,7 +65,7 @@ static NSString *shaderSource(void) {
         uint reversedZ; uint steps; uint debug;
         float vpW; float vpH;
         float intensity; float roadMax; float puddleMax; float puddleAmount; float darken; float rough; float blur; float streak; float paintMax; float thickness; float rain;
-        float mapL; float mapR; float mapT; float carRefl;
+        float mapL; float mapR; float mapT; float carRefl; float cityRefl;
     };
     constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
 
@@ -281,12 +284,24 @@ float mapFade(float2 uv, constant Params &p) {
             float chromaWeight = mix(0.75f, 0.20f, smoothstep(0.12f, 0.45f, targetSat));
             // Khi mưa, giữ lại sắc độ sơn xe để màu xe hiện rõ hơn trong phản chiếu.
             // Khi khô, vẫn dùng bộ lọc cũ để tránh đốm màu giả trên đường.
-            chromaWeight = mix(chromaWeight, 1.0f, saturate(p.rain) * 0.70f);
+            chromaWeight = mix(chromaWeight, 1.0f, max(saturate(p.rain) * 0.70f, puddleMask * 0.85f));   // trong vũng giữ cả màu lá cây
             float highlightGate = 1.0f - 0.45f * smoothstep(0.985f, 1.0f, targetLum);
             float paintTarget = chromaWeight * highlightGate;
             conf *= paintTarget;
         }
-        if (conf <= 0.01f) return;
+        // Nhà cửa, cây cối ở xa: tia dò thường trượt (lá mỏng, ở quá tầm 60 m). Lấy ảnh theo đúng hướng
+        // phản chiếu "ở vô cực", chỉ nhận trời hoặc vật nằm xa hơn vũng để không in nhầm xe, nhân vật.
+        float farW = 0.0f;
+        float2 farUV = float2(0.0f);
+        if (onRoad && R.z < -0.05f && p.cityRefl > 0.001f) {
+            float2 f = project(O + R * 300.0f, p);
+            float inside = smoothstep(-0.20f, 0.02f, f.y) * smoothstep(-0.12f, 0.02f, f.x) * smoothstep(-0.12f, 0.02f, 1.0f - f.x);
+            farUV = clamp(f, float2(0.01f), float2(0.99f));
+            float fz = rawDepth(dep, farUV, p);
+            float behind = isSky(fz, p) ? 1.0f : smoothstep(2.0f, 8.0f, linDepth(fz, p) - L0);
+            farW = inside * behind * (1.0f - smoothstep(0.05f, 0.60f, conf));
+        }
+        if (conf <= 0.01f && farW <= 0.01f) return;
 
         float3 sky = src.sample(smp, float2(clamp(uv.x, 0.02f, 0.98f), 0.12f), level(min(5.0f, top))).rgb;
         float3 refl = sky;
@@ -328,13 +343,30 @@ float mapFade(float2 uv, constant Params &p) {
         k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf);
         // Saturated hits on dry road are unreliable without material IDs.
         float colorGate = 1.0f - smoothstep(0.12f, 0.45f, satR);
-        k *= mix(0.10f + 0.90f * colorGate, 1.0f, saturate(p.rain) * 0.65f);
+        k *= mix(0.10f + 0.90f * colorGate, 1.0f, max(saturate(p.rain) * 0.65f, puddleMask * 0.85f));
         k *= smoothstep(0.20f, 0.90f, travel);                 // trúng ngay sát mặt đường là gầm/lốp: không in
 
         float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film));
         col = mix(col, refl, saturate(k));
         float bright = smoothstep(0.70f, 1.0f, max(refl.r, max(refl.g, refl.b)));
         col += refl * bright * film * k * conf * (1.0f - satR);                               // đèn thành vệt lấm tấm
+        if (farW > 0.01f) {
+            float rad = size.y * 0.004f * (0.6f + rough) * max(p.blur, 0.3f);
+            float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
+            float2 ripple = float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.012f;
+            float3 sum = float3(0.0f);
+            float ws = 0.0f;
+            for (int i = -3; i <= 3; ++i) {
+                float w = 4.0f - abs(float(i));
+                float2 o = float2((fract(jit2 + float(i) * 0.618034f) - 0.5f) * rad, (float(i) + jit2 - 0.5f) * rad * 0.8f);
+                sum += src.sample(smp, farUV + (o + ripple) / size, level(lod)).rgb * w;
+                ws += w;
+            }
+            float inWater = max(puddleMask, saturate(p.rain) * 0.22f * film);     // đang mưa: đường ướt cũng ánh nhẹ
+            float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.12f, p.puddleMax + 0.14f);
+            kf *= farW * road * inWater * min(p.cityRefl, 2.0f);
+            col = mix(col, sum / ws, saturate(min(kf, 0.75f)));
+        }
         // Không phủ SSR trực tiếp lên thân xe; chỉ lấy màu sơn làm ảnh phản chiếu trong vũng.
         dst.write(float4(col, base.a), gid);
     }
@@ -632,6 +664,7 @@ static void reloadConfig(void) {
         else if ([k isEqualToString:@"mapright"]) { gCfg.mapR = v; gMapUserX = YES; }
         else if ([k isEqualToString:@"maptop"]) { gCfg.mapT = v;  }
         else if ([k isEqualToString:@"car"]) gCfg.carRefl = MAX(0.0f, MIN(2.0f, v));
+        else if ([k isEqualToString:@"city"]) gCfg.cityRefl = MAX(0.0f, MIN(2.0f, v));
         else if ([k isEqualToString:@"fov"]) gFov = MAX(20.0f, MIN(110.0f, v));
         else if ([k isEqualToString:@"steps"]) gSteps = (uint32_t)MAX(8.0f, MIN(96.0f, v));
         else if ([k isEqualToString:@"debug"]) gCfg.debug = (uint32_t)MAX(0.0f, v);
@@ -822,7 +855,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v9 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v11 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

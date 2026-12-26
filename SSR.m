@@ -47,7 +47,7 @@ static SSRParams gCfg = {
     .streak = 3.0f,
     .paintMax = 0.30f,
     .thickness = 0.25f,
-    .mapL = 0.087f, .mapR = 0.207f, .mapT = 0.81f,
+    .mapL = 0.015f, .mapR = 0.205f, .mapT = 0.795f,
     .carRefl = 1.05f,
 };
 static float    gFov = 55.0f;
@@ -94,7 +94,7 @@ static NSString *shaderSource(void) {
 
 // vùng mini map: 1 ở trong, nhạt dần ra ngoài để không thấy mép
 float mapFade(float2 uv, constant Params &p) {
-    float f = 0.025f;
+    float f = 0.045f;
     return smoothstep(p.mapL - f, p.mapL, uv.x) * (1.0f - smoothstep(p.mapR, p.mapR + f, uv.x)) * smoothstep(p.mapT - f * 1.6f, p.mapT, uv.y);
 }
 
@@ -721,8 +721,8 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     p.rain = gRain;
     p.tanHalfFovY = tanf(gFov * (float)M_PI / 360.0f);
     p.aspect = (float)color.width / (float)color.height;
-    p.mapL *= mapScale(p.aspect);
-    p.mapR *= mapScale(p.aspect);
+    float mapW = (p.mapR - p.mapL) * mapScale(p.aspect);   // chỉ co giãn bề rộng, giữ nguyên mép trái
+    p.mapR = p.mapL + mapW;
     p.reversedZ = info.rev;
     p.steps = (pi.lowPowerModeEnabled || pi.thermalState == NSProcessInfoThermalStateSerious) ? MAX(gSteps / 2, 8u) : gSteps;
     p.vpW = info.vpW > 0 ? MIN(info.vpW, (float)depth.width) : depth.width;

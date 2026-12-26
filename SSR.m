@@ -47,7 +47,7 @@ static SSRParams gCfg = {
     .streak = 3.0f,
     .paintMax = 0.30f,
     .thickness = 0.25f,
-    .mapL = 0.015f, .mapR = 0.205f, .mapT = 0.795f,
+    .mapL = 0.0f, .mapR = 0.0f, .mapT = 1.0f,
     .carRefl = 1.05f,
 };
 static float    gFov = 55.0f;

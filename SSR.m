@@ -75,9 +75,22 @@ static NSString *shaderSource(void) {
     bool isSky(float z, constant Params &p) {
         return (p.reversedZ != 0u) ? (z <= 1e-6f) : (z >= 0.999999f);
     }
-    float rawDepth(depth2d<float, access::read> d, float2 uv, constant Params &p) {
+    float rawRead(depth2d<float, access::read> d, float2 uv, constant Params &p) {
         float2 vp = float2(p.vpW, p.vpH);
         return d.read(uint2(clamp(uv * vp, float2(0.0f), vp - 1.0f)));
+    }
+    // Game ghi đè depth trong ô chữ nhật quanh mini map, làm hiệu ứng dùng depth lộ thành khung.
+    // Trong ô đó lấy depth nội suy từ hai bên ngoài ô cùng hàng (mặt đường phẳng thì nội suy đúng).
+    // Số đo theo chiều cao chuẩn 1290: ô của game là x 182..790, y từ 1012 trở xuống.
+    float rawDepth(depth2d<float, access::read> d, float2 uv, constant Params &p) {
+        float wide = 1290.0f * p.vpW / p.vpH;
+        float2 at = float2(uv.x * wide, uv.y * 1290.0f);
+        if (at.y > 1006.0f && at.x > 172.0f && at.x < 800.0f) {
+            float zl = rawRead(d, float2(168.0f / wide, uv.y), p);
+            float zr = rawRead(d, float2(804.0f / wide, uv.y), p);
+            return mix(zl, zr, (at.x - 168.0f) / (804.0f - 168.0f));
+        }
+        return rawRead(d, uv, p);
     }
     float3 viewPos(float2 uv, float L, constant Params &p) {
         float2 n = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
@@ -144,8 +157,11 @@ float mapFade(float2 uv, constant Params &p) {
                     * smoothstep(0.02f, 0.10f, sat + lum) * step(0.001f, p.paintMax);
         float keep = 1.0f - mapFade(uv, p);
         road *= keep;
+        float2 hudAt = float2(uv.x * (size.x / size.y), uv.y) * 1290.0f;
+        if (hudAt.x > 249.0f && hudAt.x < 579.0f && hudAt.y > 1040.0f) road = 0.0f;   // không phản chiếu đè lên bản đồ
         paint *= keep;
         if (road + paint < 0.01f) return;
+        if (road < 0.01f && p.debug != 3u) return;   // không phải mặt đường thì khỏi lấy mẫu ảnh
         float top = float(src.get_num_mip_levels() - 1u);
 
         // hạt đường: chỗ trũng đọng màng nước (phản chiếu), đầu đá nhô lên thì lì
@@ -168,7 +184,7 @@ float mapFade(float2 uv, constant Params &p) {
         float neighborCount = 0.0f;
         const float2 puddleDirs[4] = { float2(-1.0f, 0.0f), float2(1.0f, 0.0f),
                                        float2(0.0f, -1.0f), float2(0.0f, 1.0f) };
-        for (int pi = 0; pi < 4; ++pi) {
+        for (int pi = 0; pi < 4 && puddleSeed > 0.0f; ++pi) {
             float2 puv = clamp(uv + puddleDirs[pi] * po, float2(0.002f), float2(0.998f));
             float pn = luma(src.sample(smp, puv, level(min(4.0f, top))).rgb);
             float pw = luma(src.sample(smp, puv, level(min(7.0f, top))).rgb);
@@ -585,6 +601,10 @@ static BOOL gMapUserX;    // người dùng tự đặt mapleft/mapright thì gi
 static float mapScale(float aspect) { return gMapUserX ? 1.0f : (2796.0f / 1290.0f) / aspect; }
 
 static void reloadConfig(void) {
+    static NSDate *seen;   // file không đổi thì khỏi đọc lại (đỡ khựng)
+    NSDate *now_ = [NSFileManager.defaultManager attributesOfItemAtPath:[docDir() stringByAppendingPathComponent:@"ssr.ini"] error:nil].fileModificationDate;
+    if (!now_ || [now_ isEqualToDate:seen]) return;
+    seen = now_;
     NSString *t = [NSString stringWithContentsOfFile:[docDir() stringByAppendingPathComponent:@"ssr.ini"]
                                             encoding:NSUTF8StringEncoding error:nil];
     for (NSString *line in [t componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {

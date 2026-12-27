@@ -192,6 +192,11 @@ float mapFade(float2 uv, constant Params &p) {
         float2 hudAt = float2(uv.x * (size.x / size.y), uv.y) * 1290.0f;
         if (hudAt.x > 250.0f && hudAt.x < 575.0f && hudAt.y > 1060.0f) road = 0.0f;   // không phản chiếu đè lên bản đồ
         paint *= keep;
+        // quanh ô depth bị HUD ghi đè: phản chiếu mờ dần về 0, không để lộ mép ô
+        float2 boxOut = max(max(float2(172.0f, 1006.0f) - hudAt, hudAt - float2(800.0f, 1290.0f)), float2(0.0f));
+        float boxFade = smoothstep(0.0f, 90.0f, length(boxOut));
+        road *= boxFade;
+        paint *= boxFade;
         if (road + paint < 0.01f) return;
         if (road < 0.01f && p.debug != 3u) return;   // không phải mặt đường thì khỏi lấy mẫu ảnh
         float top = float(src.get_num_mip_levels() - 1u);

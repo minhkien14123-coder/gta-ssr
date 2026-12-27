@@ -1,20 +1,40 @@
-name: Build SSR.dylib
-on: [push, workflow_dispatch]
+name: Build ENB
+on:
+  push:
+  workflow_dispatch:
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Build
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup iOS Toolchain & SDK
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 \
-            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -miphoneos-version-min=13.0 -fobjc-arc -O2 -dynamiclib \
-            -install_name @rpath/SSR.dylib \
-            -framework Foundation -framework UIKit -framework Metal -framework QuartzCore \
-            SSR.m -o SSR.dylib
-          codesign -f -s - SSR.dylib
-      - uses: actions/upload-artifact@v4
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          gh repo clone theos/sdks /tmp/sdks -- --depth=1
+
+      - name: Compile Dylibs
+        run: |
+          mkdir -p out
+          clang -target arm64-apple-ios14.0 \
+            -isysroot /tmp/sdks/iPhoneOS16.5.sdk \
+            -dynamiclib -fobjc-arc -O2 \
+            -fuse-ld=lld \
+            -Wl,-install_name,@rpath/ENB.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework Metal \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            ENB.m -o out/ENB.dylib
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: SSR.dylib
-          path: SSR.dylib
+          name: ENB-dylib
+          path: out/ENB.dylib

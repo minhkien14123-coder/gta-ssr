@@ -18,20 +18,22 @@ jobs:
           sudo apt-get install -y -qq clang lld llvm
           gh repo clone theos/sdks /tmp/sdks -- --depth=1
 
-      - name: Compile Dylibs
+      - name: Compile SSR
         run: |
           mkdir -p out
+          SRC=$(find . -maxdepth 3 -iname "*ssr*.m" | head -n 1)
+          echo "Compiling: $SRC -> out/SSR.dylib"
           clang -target arm64-apple-ios14.0 \
             -isysroot /tmp/sdks/iPhoneOS16.5.sdk \
             -dynamiclib -fobjc-arc -O2 \
             -fuse-ld=lld \
-            -Wl,-install_name,@rpath/ENB.dylib \
+            -Wl,-install_name,@rpath/SSR.dylib \
             -framework Foundation \
             -framework UIKit \
             -framework Metal \
             -framework QuartzCore \
             -framework CoreGraphics \
-            ENB.m -o out/ENB.dylib
+            "$SRC" -o out/SSR.dylib
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

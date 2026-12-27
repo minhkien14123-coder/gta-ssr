@@ -81,9 +81,9 @@ static NSString *shaderSource(void) {
         for (int i = 0; i < n; ++i) {
             float3 q3 = float3(dot(car.box[i].r0, P1), dot(car.box[i].r1, P1), dot(car.box[i].r2, P1));
             float2 mid = (car.box[i].bmin.xy + car.box[i].bmax.xy) * 0.5f;
-            float2 ext = (car.box[i].bmax.xy - car.box[i].bmin.xy) * 0.5f + float2(0.15f, 0.35f);
+            float2 ext = (car.box[i].bmax.xy - car.box[i].bmin.xy) * 0.5f + float2(0.45f, 0.70f);
             float2 away = max(abs(q3.xy - mid) - ext, float2(0.0f));
-            float low = 1.0f - smoothstep(car.box[i].bmin.z + 0.50f, car.box[i].bmin.z + 0.90f, q3.z);
+            float low = 1.0f - smoothstep(car.box[i].bmin.z + 1.10f, car.box[i].bmin.z + 1.35f, q3.z);
             u = max(u, (1.0f - smoothstep(0.00f, 0.35f, length(away))) * low);
         }
         return u;
@@ -176,6 +176,7 @@ float mapFade(float2 uv, constant Params &p) {
 
         float4 base = src.read(gid);
         float lum = luma(base.rgb);
+        if (lum < 0.15f && p.debug == 0u) return;
         float mx = max(base.r, max(base.g, base.b));
         float sat = (mx - min(base.r, min(base.g, base.b))) / max(mx, 1e-3f);
         float flatK = smoothstep(0.72f, 0.90f, N.y);
@@ -239,23 +240,30 @@ float mapFade(float2 uv, constant Params &p) {
         // nền ngay dưới xe/vật thấp: tối là do bóng chứ không phải vũng nước, và không in phản chiếu vào gầm
         float cover = 0.0f;
         if (puddleMask > 0.001f || wet > 0.001f) {
-            if (car.cam.w > 0.5f) {   // Có hộp xe ScriptHookV: chỉ dùng hình học hộp xe.
+            if (car.cam.w > 0.5f) {
                 float zz = (p.reversedZ != 0u) ? (1.0f - z0) : z0;
                 float Lc = (car.cam.y * car.cam.z) / max(car.cam.z - zz * (car.cam.z - car.cam.y), 1e-5f);
                 float2 nd = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
                 cover = underCar(float3(nd.x * car.cam.x * p.aspect * Lc, nd.y * car.cam.x * Lc, -Lc), car);
-            } else {                 // Dự phòng khi không có dữ liệu hộp xe.
-                for (int j = 1; j <= 6; ++j) {
-                    float2 qu = uv - float2(0.0f, float(j) * 0.012f);
-                    if (qu.y <= 0.0f) break;
-                    float3 D = posAt(dep, qu, p) - P;
-                    cover = max(cover, smoothstep(0.06f, 0.20f, dot(D, N)) * (1.0f - smoothstep(0.8f, 1.4f, length(D))));
+            } else {
+                const float offsets[3] = { 0.0f, -0.035f, 0.035f };
+                for (int ray = 0; ray < 3; ++ray) {
+                    for (int j = 1; j <= 22; ++j) {
+                        float2 qu = uv + float2(offsets[ray], -float(j) * 0.011f);
+                        if (qu.y <= 0.0f) break;
+                        float3 D = posAt(dep, qu, p) - P;
+                        if (dot(D, N) > 0.04f && length(D) < 2.2f) {
+                            cover = 1.0f;
+                            return;
+                        }
+                    }
                 }
             }
+            if (cover > 0.05f) return;
             puddleMask *= 1.0f - cover;
         }
         // Màng nước khi mưa làm phản chiếu vật gần gọn và rõ hơn; vũng thật vẫn giữ độ bóng riêng.
-        float rough = saturate(p.rough) * (1.0f - 0.35f * puddleMask) * (1.0f - 0.30f * puddleMask * min(p.carRefl, 1.0f));
+        float rough = 0.68f * (1.0f - 0.35f * puddleMask) * (1.0f - 0.30f * puddleMask * min(p.carRefl, 1.0f));
         rough *= 1.0f - 0.28f * saturate(p.rain) * min(p.carRefl, 1.0f);
 
         if (road < 0.01f || (puddleMask < 0.001f && wet < 0.001f)) return;   // Chỉ bỏ qua khi không mưa và cũng không còn vũng.
@@ -317,6 +325,7 @@ float mapFade(float2 uv, constant Params &p) {
             conf *= edge.x * edge.y;
             travel = length(viewPos(hitUV, hitL, p) - P);
 
+            // Loại va chạm quá gần: không phản chiếu lốp và ống xả.
             // SSR không có Material-ID: không được loại sơn đen/trắng/bạc chỉ vì ít bão hoà.
             // Dùng bộ lọc mềm: màu có sắc độ được ưu tiên, màu trung tính vẫn được giữ lại.
             float3 target = src.sample(smp, hitUV, level(0.0f)).rgb;
@@ -372,8 +381,9 @@ float mapFade(float2 uv, constant Params &p) {
 
         float cosT = saturate(dot(N, -V));
         float fres = pow(1.0f - cosT, 5.0f);
-        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(p.roadMax, p.puddleMax, puddle));
-        k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), rough), 1.0f, puddle);   // đá lì, khe ướt bóng
+        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(0.34f, 0.36f, puddle));
+        k *= smoothstep(2.20f, 3.50f, travel);
+        k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), 0.68f), 1.0f, puddle);   // đá lì, khe ướt bóng
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
@@ -389,7 +399,6 @@ float mapFade(float2 uv, constant Params &p) {
         float colorGate = max(saturate(p.rain) * 0.75f, max(puddleMask, nearObj) * 0.90f);
         float hueKeep = 1.0f - smoothstep(0.12f, 0.45f, satR);
         k *= mix(0.10f + 0.90f * hueKeep, 1.0f, colorGate);
-        k *= smoothstep(1.15f, 2.20f, travel);                 // loại bỏ tia bắn từ mặt đường đâm ngược lên gầm/lốp/ống xả
 
         float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film));
         col = mix(col, refl, saturate(k));
@@ -996,6 +1005,6 @@ __attribute__((constructor)) static void ssr_init(void) {
     Class l = [CAMetalLayer class];
     swizzle(l, @selector(setFramebufferOnly:), (IMP)h_setFBO, (IMP *)&o_setFBO);
     swizzle(l, @selector(nextDrawable), (IMP)h_next, (IMP *)&o_next);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ install(); });
 }

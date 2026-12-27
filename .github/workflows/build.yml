@@ -1,4 +1,4 @@
-name: Build ENB
+name: Build SSR
 on:
   push:
   workflow_dispatch:
@@ -36,5 +36,5 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ENB-dylib
-          path: out/ENB.dylib
+          name: SSR-dylib
+          path: out/SSR.dylib

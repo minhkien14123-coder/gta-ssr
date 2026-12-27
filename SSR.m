@@ -1,3 +1,4 @@
+// SSR.m v15: hết nhận bóng cây thành vũng nước lúc trời khô (vũng chỉ có khi đường còn ướt; ssr.ini drypuddle=1 để như cũ).
 // SSR.m v14: khóa chặt vùng gầm/cản sau xe, chặn SSR đè lên bóng tối mặt đường và tia va chạm gần.
 // SSR.m v13: bỏ mảng đen dưới gầm bằng hộp xe thật từ ScriptHookV; khung mini map sát bản đồ.
 // SSR.m v12: không in phản chiếu vào vùng gầm xe.
@@ -38,6 +39,7 @@ typedef struct {
     float mapL, mapR, mapT;          // khung mini map (uv), kéo xuống tới đáy màn hình
     float carRefl;                   // độ rõ của sơn xe in xuống vũng nước (0 = tắt phần thêm)
     float cityRefl;                  // độ rõ nhà cửa/cây cối trong vũng (0 = tắt)
+    float dryPuddle;                 // 1 = vẫn dò vũng khi đường khô (dễ nhầm bóng cây)
 } SSRParams;
 
 static SSRParams gCfg = {
@@ -68,7 +70,7 @@ static NSString *shaderSource(void) {
         uint reversedZ; uint steps; uint debug;
         float vpW; float vpH;
         float intensity; float roadMax; float puddleMax; float puddleAmount; float darken; float rough; float blur; float streak; float paintMax; float thickness; float rain;
-        float mapL; float mapR; float mapT; float carRefl; float cityRefl;
+        float mapL; float mapR; float mapT; float carRefl; float cityRefl; float dryPuddle;
     };
     constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     struct Box { float4 r0; float4 r1; float4 r2; float4 bmin; float4 bmax; };
@@ -232,6 +234,8 @@ float mapFade(float2 uv, constant Params &p) {
         }
         float puddleCoherence = smoothstep(0.5f, 2.0f, neighborCount);
         float puddle = puddleSeed * puddleCoherence;
+        // Bóng cây / bóng nhà cũng là mảng tối y như vũng, nhìn ảnh không phân biệt được. Đường khô thì không có vũng.
+        puddle *= max(smoothstep(0.02f, 0.30f, p.rain), saturate(p.dryPuddle));
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
         bool onRoad = road > paint;
         float wet = saturate(p.rain) * min(p.carRefl, 1.5f);                 // Khi đang mưa: cho phép phản chiếu trên mặt đường ướt, không cần có vũng.
@@ -802,6 +806,7 @@ static void reloadConfig(void) {
         else if ([k isEqualToString:@"mapright"]) { gCfg.mapR = v; gMapUserX = YES; }
         else if ([k isEqualToString:@"maptop"]) { gCfg.mapT = v;  }
         else if ([k isEqualToString:@"car"]) gCfg.carRefl = MAX(0.0f, MIN(2.0f, v));
+        else if ([k isEqualToString:@"drypuddle"]) gCfg.dryPuddle = MAX(0.0f, MIN(1.0f, v));
         else if ([k isEqualToString:@"city"]) gCfg.cityRefl = MAX(0.0f, MIN(2.0f, v));
         else if ([k isEqualToString:@"fov"]) gFov = MAX(20.0f, MIN(110.0f, v));
         else if ([k isEqualToString:@"steps"]) gSteps = (uint32_t)MAX(8.0f, MIN(96.0f, v));
@@ -998,7 +1003,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v14 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v15 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

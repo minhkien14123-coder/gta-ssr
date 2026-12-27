@@ -1,3 +1,5 @@
+// SSR.m v13: bỏ mảng đen dưới gầm bằng hộp xe thật từ ScriptHookV; khung mini map sát bản đồ.
+// SSR.m v12: không in phản chiếu vào vùng gầm xe.
 // SSR.m v11: vũng nước mưa in được nhà cửa, cây cối ở xa (ssr.ini: city=0..2, mặc định 1).
 // SSR.m v10: tăng độ rõ phản chiếu xe khi mưa, giữ lọc chống đốm màu lúc khô; sửa mảng đen dưới gầm xe (bóng gầm không còn bị tính là vũng, bỏ phần đoán gầm).
 // SSR.m v8: đang mưa thì cả mặt đường ướt in màu sơn xe ở gần (đọc thời tiết thật qua ScriptHookV),
@@ -54,7 +56,7 @@ static SSRParams gCfg = {
     .cityRefl = 1.0f,
 };
 static float    gFov = 55.0f;
-static uint32_t gSteps = 40;
+static uint32_t gSteps = 24;
 
 #define SSR_MSL(...) @#__VA_ARGS__
 
@@ -68,6 +70,23 @@ static NSString *shaderSource(void) {
         float mapL; float mapR; float mapT; float carRefl; float cityRefl;
     };
     constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    struct Box { float4 r0; float4 r1; float4 r2; float4 bmin; float4 bmax; };
+    struct Cars { float4 cam; Box box[8]; };
+    // 1 = mặt đường dưới gầm / sát thân xe (cam = tan nửa góc nhìn, near, far, số xe)
+    float underCar(float3 W, constant Cars &car) {
+        int n = min(int(car.cam.w), 8);
+        float4 P1 = float4(W, 1.0f);
+        float u = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            float3 q3 = float3(dot(car.box[i].r0, P1), dot(car.box[i].r1, P1), dot(car.box[i].r2, P1));
+            float2 mid = (car.box[i].bmin.xy + car.box[i].bmax.xy) * 0.5f;
+            float2 ext = (car.box[i].bmax.xy - car.box[i].bmin.xy) * 0.5f;
+            float2 away = max(abs(q3.xy - mid) - ext, float2(0.0f));
+            float low = 1.0f - smoothstep(car.box[i].bmin.z + 0.40f, car.box[i].bmin.z + 0.75f, q3.z);
+            u = max(u, (1.0f - smoothstep(0.45f, 1.30f, length(away))) * low);
+        }
+        return u;
+    }
 
     float luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
 
@@ -89,9 +108,18 @@ static NSString *shaderSource(void) {
         float wide = 1290.0f * p.vpW / p.vpH;
         float2 at = float2(uv.x * wide, uv.y * 1290.0f);
         if (at.y > 1006.0f && at.x > 172.0f && at.x < 800.0f) {
-            float zl = rawRead(d, float2(168.0f / wide, uv.y), p);
-            float zr = rawRead(d, float2(804.0f / wide, uv.y), p);
-            return mix(zl, zr, (at.x - 168.0f) / (804.0f - 168.0f));
+            // mặt đường là mặt phẳng nên depth thô biến đổi đều theo chiều dọc: kéo tiếp từ 2 điểm ngay trên ô
+            float za = rawRead(d, float2(uv.x, 940.0f / 1290.0f), p);
+            float zb = rawRead(d, float2(uv.x, 1000.0f / 1290.0f), p);
+            float step = (p.reversedZ != 0u) ? max(zb - za, 0.0f) : min(zb - za, 0.0f);
+            if (fabs(step) > 0.25f * fabs((p.reversedZ != 0u) ? zb : 1.0f - zb)) step = 0.0f;   // mép vật thể: giữ nguyên độ sâu
+            float vert = clamp(zb + step * (at.y - 1000.0f) / 60.0f, 0.0f, 1.0f);
+            float zl = rawRead(d, float2(166.0f / wide, uv.y), p);
+            float zr = rawRead(d, float2(808.0f / wide, uv.y), p);
+            float horz = mix(zl, zr, saturate((at.x - 166.0f) / 642.0f));
+            float raw = rawRead(d, uv, p);
+            // lấy trung vị: depth thật còn tốt thì giữ (không lộ mép ô), bị HUD ghi đè thì dùng số ước lượng
+            return max(min(raw, vert), min(max(raw, vert), horz));
         }
         return rawRead(d, uv, p);
     }
@@ -117,6 +145,7 @@ float mapFade(float2 uv, constant Params &p) {
                     depth2d<float, access::read>    dep  [[texture(1)]],
                     texture2d<float, access::write> dst  [[texture(2)]],
                     constant Params &p                   [[buffer(0)]],
+                    constant Cars &car                   [[buffer(1)]],
                     uint2 gid                            [[thread_position_in_grid]])
     {
         if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
@@ -161,7 +190,7 @@ float mapFade(float2 uv, constant Params &p) {
         float keep = 1.0f - mapFade(uv, p);
         road *= keep;
         float2 hudAt = float2(uv.x * (size.x / size.y), uv.y) * 1290.0f;
-        if (hudAt.x > 249.0f && hudAt.x < 579.0f && hudAt.y > 1040.0f) road = 0.0f;   // không phản chiếu đè lên bản đồ
+        if (hudAt.x > 250.0f && hudAt.x < 575.0f && hudAt.y > 1060.0f) road = 0.0f;   // không phản chiếu đè lên bản đồ
         paint *= keep;
         if (road + paint < 0.01f) return;
         if (road < 0.01f && p.debug != 3u) return;   // không phải mặt đường thì khỏi lấy mẫu ảnh
@@ -201,14 +230,20 @@ float mapFade(float2 uv, constant Params &p) {
         float wet = saturate(p.rain) * min(p.carRefl, 1.5f);                 // Khi đang mưa: cho phép phản chiếu trên mặt đường ướt, không cần có vũng.
         // Khi tạnh mưa: wet = 0; puddleMask vẫn hoạt động nếu vũng nước còn nhìn thấy.
         float puddleMask = smoothstep(0.30f, 0.66f, puddle);
-        // nền ngay dưới xe/vật thấp: tối là do bóng chứ không phải vũng nước
-        if (puddleMask > 0.001f) {
-            float cover = 0.0f;
-            for (int j = 1; j <= 8; ++j) {
+        // nền ngay dưới xe/vật thấp: tối là do bóng chứ không phải vũng nước, và không in phản chiếu vào gầm
+        float cover = 0.0f;
+        if (puddleMask > 0.001f || wet > 0.001f) {
+            for (int j = 1; j <= 12; ++j) {
                 float2 qu = uv - float2(0.0f, float(j) * 0.016f);
                 if (qu.y <= 0.0f) break;
                 float3 D = posAt(dep, qu, p) - P;
                 cover = max(cover, smoothstep(0.06f, 0.20f, dot(D, N)) * (1.0f - smoothstep(0.8f, 1.4f, length(D))));
+            }
+            if (car.cam.w > 0.5f) {   // hộp xe thật: chắc chắn hơn việc đoán qua hình
+                float zz = (p.reversedZ != 0u) ? (1.0f - z0) : z0;
+                float Lc = (car.cam.y * car.cam.z) / max(car.cam.z - zz * (car.cam.z - car.cam.y), 1e-5f);
+                float2 nd = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+                cover = max(cover, underCar(float3(nd.x * car.cam.x * p.aspect * Lc, nd.y * car.cam.x * Lc, -Lc), car));
             }
             puddleMask *= 1.0f - cover;
         }
@@ -299,7 +334,7 @@ float mapFade(float2 uv, constant Params &p) {
             farUV = clamp(f, float2(0.01f), float2(0.99f));
             float fz = rawDepth(dep, farUV, p);
             float behind = isSky(fz, p) ? 1.0f : smoothstep(2.0f, 8.0f, linDepth(fz, p) - L0);
-            farW = inside * behind * (1.0f - smoothstep(0.05f, 0.60f, conf));
+            farW = inside * behind * (1.0f - smoothstep(0.05f, 0.60f, conf)) * (1.0f - cover);
         }
         if (conf <= 0.01f && farW <= 0.01f) return;
 
@@ -340,7 +375,7 @@ float mapFade(float2 uv, constant Params &p) {
         // Đang mưa: có thể phản chiếu vật gần trên đường ướt dù chưa nhận diện vũng.
         // Tạnh mưa: wetCar = 0, nhưng puddleMask vẫn giữ phản chiếu ở các vũng còn tồn tại.
         float wetCar = saturate(wet * nearObj * (0.65f + 0.35f * film));
-        k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf);
+        k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf) * (1.0f - cover);
         // Saturated hits on dry road are unreliable without material IDs.
         float colorGate = 1.0f - smoothstep(0.12f, 0.45f, satR);
         k *= mix(0.10f + 0.90f * colorGate, 1.0f, max(saturate(p.rain) * 0.65f, puddleMask * 0.85f));
@@ -564,6 +599,87 @@ static void      (*sInit)(uint64_t);
 static uint64_t *(*sCall)(void);
 static volatile float gGameRain = -1.0f;          // -1 = chưa đọc được từ game
 
+typedef struct { float r0[4], r1[4], r2[4], bmin[4], bmax[4]; } SSRBox;
+typedef struct { float cam[4]; SSRBox box[8]; } SSRCars;
+typedef struct { float x; uint32_t p0; float y; uint32_t p1; float z; uint32_t p2; } SSRV3;
+static void (*sPush)(uint64_t);
+static int  (*sAllCars)(int *, int);
+static SSRCars gCars;
+static double gCarsAt;
+static os_unfair_lock gCarsLock = OS_UNFAIR_LOCK_INIT;
+
+static float sF(uint64_t v) { float f; memcpy(&f, &v, 4); return f; }
+static uint64_t *sNat(uint64_t hash, int n, const uint64_t *a) {
+    sInit(hash);
+    for (int i = 0; i < n; i++) sPush(a[i]);
+    return sCall();
+}
+#define SN(h, ...) sNat(h, (int)(sizeof((uint64_t[]){__VA_ARGS__}) / 8), (uint64_t[]){__VA_ARGS__})
+
+// lấy 8 xe gần camera nhất, đổi sang hộp trong hệ camera
+static void readCars(void) {
+    if (!sPush || !sAllCars) return;
+    const float D = (float)M_PI / 180.0f;
+    SSRCars out = {0};
+    uint64_t *v = sNat(0xA200EB1EE790F448ULL, 0, NULL);
+    float c[3] = { sF(v[0]), sF(v[1]), sF(v[2]) };
+    v = SN(0x5B4E4C817FCC2DFBULL, 2);
+    float px = sF(v[0]) * D, ry = sF(v[1]) * D, yz = sF(v[2]) * D;
+    float F[3] = { -sinf(yz) * cosf(px), cosf(yz) * cosf(px), sinf(px) };
+    float R0[3] = { cosf(yz), sinf(yz), 0 };
+    float U0[3] = { R0[1] * F[2] - R0[2] * F[1], R0[2] * F[0] - R0[0] * F[2], R0[0] * F[1] - R0[1] * F[0] };
+    float R[3], U[3];
+    for (int i = 0; i < 3; i++) R[i] = R0[i] * cosf(ry) - U0[i] * sinf(ry);
+    U[0] = R[1] * F[2] - R[2] * F[1]; U[1] = R[2] * F[0] - R[0] * F[2]; U[2] = R[0] * F[1] - R[1] * F[0];
+    static int all[512];
+    int total = sAllCars(all, 512), near[8], count = 0;
+    float dist[8];
+    for (int k = 0; k < total && k < 512; k++) {
+        v = SN(0x3FEF770D40960D5AULL, (uint32_t)all[k], 1);
+        float dx = sF(v[0]) - c[0], dy = sF(v[1]) - c[1], dz = sF(v[2]) - c[2];
+        float d = dx * dx + dy * dy + dz * dz;
+        if (d > 3600.0f || (count == 8 && d >= dist[7])) continue;
+        int j = count < 8 ? count++ : 7;
+        while (j > 0 && dist[j - 1] > d) { dist[j] = dist[j - 1]; near[j] = near[j - 1]; j--; }
+        dist[j] = d; near[j] = all[k];
+    }
+    for (int n = 0; n < count; n++) {
+        uint64_t veh = (uint32_t)near[n];
+        SSRV3 f = {0}, r = {0}, u = {0}, pos = {0}, mn = {0}, mx = {0};
+        SN(0xECB2FC7235A7D137ULL, veh, (uint64_t)&f, (uint64_t)&r, (uint64_t)&u, (uint64_t)&pos);
+        uint64_t model = *SN(0x9F47B058362C84B5ULL, veh);
+        SN(0x03E8D3D5F549087AULL, model, (uint64_t)&mn, (uint64_t)&mx);
+        // lùi xe đúng quãng đi trong một khung cho khớp với camera
+        static struct { uint64_t veh; SSRV3 pos; double at; } prev[256];
+        unsigned s = (unsigned)((veh >> 8) % 256);
+        double now = CACurrentMediaTime();
+        float mv[3] = {0};
+        if (prev[s].veh == veh && now - prev[s].at < 0.6) {
+            float a = pos.x - prev[s].pos.x, b = pos.y - prev[s].pos.y, e = pos.z - prev[s].pos.z;
+            if (a * a + b * b + e * e < 400.0f) { mv[0] = a; mv[1] = b; mv[2] = e; }
+        }
+        prev[s].veh = veh; prev[s].pos = pos; prev[s].at = now;
+        SSRV3 ax[3] = { r, f, u };
+        SSRBox *b = &out.box[n];
+        float *rows[3] = { b->r0, b->r1, b->r2 };
+        for (int i = 0; i < 3; i++) {
+            rows[i][0] = ax[i].x * R[0] + ax[i].y * R[1] + ax[i].z * R[2];
+            rows[i][1] = ax[i].x * U[0] + ax[i].y * U[1] + ax[i].z * U[2];
+            rows[i][2] = -(ax[i].x * F[0] + ax[i].y * F[1] + ax[i].z * F[2]);
+            rows[i][3] = ax[i].x * (c[0] - pos.x + mv[0]) + ax[i].y * (c[1] - pos.y + mv[1]) + ax[i].z * (c[2] - pos.z + mv[2]);
+        }
+        b->bmin[0] = mn.x; b->bmin[1] = mn.y; b->bmin[2] = mn.z;
+        b->bmax[0] = mx.x; b->bmax[1] = mx.y; b->bmax[2] = mx.z;
+    }
+    out.cam[0] = tanf(sF(*sNat(0x80EC114669DAEFF4ULL, 0, NULL)) * D * 0.5f);
+    out.cam[1] = sF(*sNat(0xD0082607100D7193ULL, 0, NULL));
+    out.cam[2] = sF(*sNat(0xDFC8CBC606FDB0FCULL, 0, NULL));
+    out.cam[3] = out.cam[0] > 0.01f ? count : 0;
+    os_unfair_lock_lock(&gCarsLock);
+    gCars = out; gCarsAt = CACurrentMediaTime();
+    os_unfair_lock_unlock(&gCarsLock);
+}
+
 static void weatherScript(void) {
     for (;;) {
         sInit(HASH_GET_RAIN_LEVEL);
@@ -571,7 +687,8 @@ static void weatherScript(void) {
         float v = 0.0f;
         if (r) memcpy(&v, r, sizeof(v));
         gGameRain = MAX(0.0f, MIN(1.0f, v));
-        sWait(200);
+        readCars();
+        sWait(0);
     }
 }
 
@@ -585,6 +702,8 @@ static void hookWeather(void) {
     sWait = (void (*)(uint32_t))dlsym(h, "scriptWait");
     sInit = (void (*)(uint64_t))dlsym(h, "nativeInit");
     sCall = (uint64_t *(*)(void))dlsym(h, "nativeCall");
+    sPush = (void (*)(uint64_t))dlsym(h, "nativePush64");
+    sAllCars = (int (*)(int *, int))dlsym(h, "worldGetAllVehicles");
     if (!sRegister || !sWait || !sInit || !sCall) return;
     done = YES;
     sRegister((void *)&gGameRain, weatherScript);
@@ -787,6 +906,11 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     [ce setTexture:depth atIndex:1];
     [ce setTexture:color atIndex:2];
     [ce setBytes:&p length:sizeof(p) atIndex:0];
+    os_unfair_lock_lock(&gCarsLock);
+    SSRCars cars = gCars;
+    if (CACurrentMediaTime() - gCarsAt > 0.6) cars.cam[3] = 0;
+    os_unfair_lock_unlock(&gCarsLock);
+    [ce setBytes:&cars length:sizeof(cars) atIndex:1];
     NSUInteger tw = gPSO.threadExecutionWidth;
     MTLSize tg = MTLSizeMake(tw, MAX(gPSO.maxTotalThreadsPerThreadgroup / tw, 1), 1);
     // dispatchThreadgroups chạy được trên mọi GPU; kernel tự bỏ qua thread thừa ở mép
@@ -855,7 +979,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v11 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v13 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

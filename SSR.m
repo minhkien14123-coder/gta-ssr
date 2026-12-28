@@ -74,7 +74,7 @@ static NSString *shaderSource(void) {
     };
     constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     struct Box { float4 r0; float4 r1; float4 r2; float4 bmin; float4 bmax; };
-    struct Cars { float4 cam; Box box[8]; };
+    struct Cars { float4 cam; float4 sea; Box box[8]; };
     // 1 = mặt đường dưới gầm / cản sau / sát thân xe (cam = tan nửa góc nhìn, near, far, số xe)
     float underCar(float3 W, constant Cars &car) {
         int n = min(int(car.cam.w), 8);
@@ -199,8 +199,15 @@ float mapFade(float2 uv, constant Params &p) {
         // quanh ô depth bị HUD ghi đè: phản chiếu mờ dần về 0, không để lộ mép ô
         float2 boxOut = max(max(float2(172.0f, 1006.0f) - hudAt, hudAt - float2(800.0f, 1290.0f)), float2(0.0f));
         float boxFade = smoothstep(0.0f, 90.0f, length(boxOut));
-        road *= boxFade;
-        paint *= boxFade;
+        road *= mix(0.65f, 1.0f, boxFade);      // quanh bản đồ chỉ giảm nhẹ: không để lại ô trống phản chiếu
+        paint *= mix(0.65f, 1.0f, boxFade);
+        // mặt biển (cao độ 0) không phải đường: sóng làm nhận diện vũng đổi liên tục => nhấp nháy khi mưa
+        if (dot(car.sea.xyz, car.sea.xyz) > 0.5f) {
+            float wz = car.sea.w + dot(car.sea.xyz, P);
+            float land = smoothstep(0.9f, 1.6f, abs(wz));
+            road *= land;
+            paint *= land;
+        }
         if (road + paint < 0.01f) return;
         if (road < 0.01f && p.debug != 3u) return;   // không phải mặt đường thì khỏi lấy mẫu ảnh
         float top = float(src.get_num_mip_levels() - 1u);
@@ -364,6 +371,7 @@ float mapFade(float2 uv, constant Params &p) {
         if (conf > 0.0f) {
             float scale = p.blur * size.y / 720.0f;
             float rad = onRoad ? (1.0f + travel * 2.5f) * rough : 0.7f + travel * 0.25f;
+            rad *= mix(0.50f, 1.0f, smoothstep(3.0f, 14.0f, travel));       // vật gần (xe) in gọn nét
             rad = clamp(rad * scale, 1.0f, size.y * 0.045f);
             float st = onRoad ? p.streak : 1.0f;
             // hạt đường xé vụn hình phản chiếu, chủ yếu theo chiều dọc
@@ -386,7 +394,7 @@ float mapFade(float2 uv, constant Params &p) {
         float cosT = saturate(dot(N, -V));
         float fres = pow(1.0f - cosT, 5.0f);
         float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(0.34f, 0.36f, puddle));
-        k *= smoothstep(2.20f, 3.50f, travel);
+        k *= smoothstep(1.50f, 2.80f, travel);
         k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), 0.68f), 1.0f, puddle);   // đá lì, khe ướt bóng
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
         float mxR = max(refl.r, max(refl.g, refl.b));
@@ -398,6 +406,7 @@ float mapFade(float2 uv, constant Params &p) {
         // Tạnh mưa: wetCar = 0, nhưng puddleMask vẫn giữ phản chiếu ở các vũng còn tồn tại.
         float wetCar = saturate(max(wet, puddleMask * 0.85f) * nearObj * min(p.carRefl, 1.5f));
         float shadowGate = smoothstep(0.08f, 0.22f, lum);
+        k *= 1.0f + 0.75f * nearObj * max(puddleMask, saturate(p.rain));   // xe và vật gần: đậm hơn khi có nước
         k *= road * max(puddleMask, wetCar) * smoothstep(0.0f, 0.35f, conf) * (1.0f - cover) * shadowGate;
         // Saturated hits on dry road are unreliable without material IDs.
         float colorGate = max(saturate(p.rain) * 0.75f, max(puddleMask, nearObj) * 0.90f);
@@ -405,11 +414,11 @@ float mapFade(float2 uv, constant Params &p) {
         k *= mix(0.10f + 0.90f * hueKeep, 1.0f, colorGate);
 
         float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film));
-        col = mix(col, refl, saturate(k));
+        col = mix(col, refl, min(k, 0.62f));
         float bright = smoothstep(0.70f, 1.0f, max(refl.r, max(refl.g, refl.b)));
         col += refl * bright * film * k * conf * (1.0f - satR);                               // đèn thành vệt lấm tấm
         if (farW > 0.01f) {
-            float rad = size.y * 0.004f * (0.6f + rough) * max(p.blur, 0.3f);
+            float rad = size.y * 0.0028f * (0.6f + rough) * max(p.blur, 0.3f);
             float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
             float2 ripple = float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.012f;
             float3 sum = float3(0.0f);
@@ -420,8 +429,8 @@ float mapFade(float2 uv, constant Params &p) {
                 sum += src.sample(smp, farUV + (o + ripple) / size, level(lod)).rgb * w;
                 ws += w;
             }
-            float inWater = max(puddleMask, saturate(p.rain) * 0.22f * film);     // đang mưa: đường ướt cũng ánh nhẹ
-            float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.12f, p.puddleMax + 0.14f);
+            float inWater = max(puddleMask, saturate(p.rain) * 0.32f * film);     // đang mưa: đường ướt cũng ánh nhẹ
+            float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.20f, p.puddleMax + 0.24f);
             kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate;
             col = mix(col, sum / ws, saturate(min(kf, 0.75f)));
         }
@@ -623,7 +632,7 @@ static uint64_t *(*sCall)(void);
 static volatile float gGameRain = -1.0f;          // -1 = chưa đọc được từ game
 
 typedef struct { float r0[4], r1[4], r2[4], bmin[4], bmax[4]; } SSRBox;
-typedef struct { float cam[4]; SSRBox box[8]; } SSRCars;
+typedef struct { float cam[4]; float sea[4]; SSRBox box[8]; } SSRCars;
 typedef struct { float x; uint32_t p0; float y; uint32_t p1; float z; uint32_t p2; } SSRV3;
 static void (*sPush)(uint64_t);
 static int  (*sAllCars)(int *, int);
@@ -698,6 +707,8 @@ static void readCars(void) {
     out.cam[1] = sF(*sNat(0xD0082607100D7193ULL, 0, NULL));
     out.cam[2] = sF(*sNat(0xDFC8CBC606FDB0FCULL, 0, NULL));
     out.cam[3] = out.cam[0] > 0.01f ? count : 0;
+    // độ cao thế giới của một điểm = sea.w + dot(sea.xyz, điểm trong hệ camera)
+    out.sea[0] = R[2]; out.sea[1] = U[2]; out.sea[2] = -F[2]; out.sea[3] = c[2];
     os_unfair_lock_lock(&gCarsLock);
     gCars = out; gCarsAt = CACurrentMediaTime();
     os_unfair_lock_unlock(&gCarsLock);

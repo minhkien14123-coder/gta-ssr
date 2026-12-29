@@ -373,13 +373,14 @@ float mapFade(float2 uv, constant Params &p) {
             float inside = smoothstep(-0.20f, 0.02f, f.y) * smoothstep(-0.12f, 0.02f, f.x) * smoothstep(-0.12f, 0.02f, 1.0f - f.x);
             farUV = clamp(f, float2(0.01f), float2(0.99f));
             float fz = rawDepth(dep, farUV, p);
-            float behind = isSky(fz, p) ? 1.0f : smoothstep(2.0f, 8.0f, linDepth(fz, p) - L0);
+            // Chỉ nhận hình học thật (nhà/cây/xe/NPC); bỏ hoàn toàn pixel bầu trời.
+            float behind = isSky(fz, p) ? 0.0f : smoothstep(2.0f, 8.0f, linDepth(fz, p) - L0);
             farW = inside * behind * (1.0f - smoothstep(0.05f, 0.60f, conf)) * (1.0f - 0.75f * cover);
         }
         if (conf <= 0.01f && farW <= 0.01f && puddleMask <= 0.01f) return;
 
-        float3 sky = src.sample(smp, float2(clamp(uv.x, 0.02f, 0.98f), 0.12f), level(min(5.0f, top))).rgb;
-        float3 refl = sky;
+        // Không lấy màu bầu trời làm ảnh phản chiếu nền.
+        float3 refl = float3(0.0f);
         if (conf > 0.0f) {
             float scale = p.blur * size.y / 720.0f;
             float rad = onRoad ? (1.0f + travel * 2.5f) * rough : 0.7f + travel * 0.25f;
@@ -398,7 +399,7 @@ float mapFade(float2 uv, constant Params &p) {
                 sum += src.sample(smp, hitUV + (o + wobble) / size, level(lod)).rgb * w;
                 ws += w;
             }
-            refl = mix(sky, sum / ws, conf);
+            refl = sum / max(ws, 1e-3f);
         }
         // xa thì nhạt màu; gần (xe) giữ nguyên màu sơn
         refl = mix(float3(luma(refl)), refl, mix(1.0f, 0.7f, smoothstep(2.0f, 12.0f, travel)));
@@ -412,6 +413,11 @@ float mapFade(float2 uv, constant Params &p) {
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
+        // Chặn riêng phản chiếu sáng gần như trắng ở cả nhánh SSR chính,
+        // không chỉ nhánh farW; vẫn giữ các phản chiếu có màu của đèn/cây/xe.
+        float reflLum = luma(refl);
+        float neutralBright = smoothstep(0.32f, 0.68f, reflLum) * (1.0f - smoothstep(0.07f, 0.22f, satR));
+        float neutralGate = 1.0f - 0.78f * neutralBright;
         float nearObj = conf * (1.0f - smoothstep(5.0f, 24.0f, travel));
         // No extra near-object boost: avoid isolated car-color patches on slopes.
         // Keep the base reflection only; suppress strongly saturated hits outside rain.
@@ -426,13 +432,14 @@ float mapFade(float2 uv, constant Params &p) {
         float colorGate = max(smoothstep(0.02f, 0.30f, p.rain), max(puddleMask, nearObj) * 0.90f);
         float hueKeep = 1.0f - smoothstep(0.12f, 0.45f, satR);
         k *= mix(0.10f + 0.90f * hueKeep, 1.0f, colorGate);
+        k *= neutralGate;  // giảm vệt trắng bạc do phản chiếu trung tính quá sáng
 
         // Không tự phủ lớp tối lên mặt đường: chỉ giữ màu nền gốc làm điểm xuất phát.
         float3 col = base.rgb;
         col = mix(col, refl, min(k, 0.38f));
-        col = mix(col, sky, 0.14f * puddleMask * road * (1.0f - conf) * (1.0f - farW) * (1.0f - cover));   // tia trượt: vũng vẫn ánh trời
+        // Không trộn bầu trời/mây vào mặt đường khi tia SSR không tìm thấy vật thể.
         float bright = smoothstep(0.88f, 1.0f, max(refl.r, max(refl.g, refl.b)));
-        col += refl * bright * film * k * conf * (1.0f - satR) * 0.18f;                               // đèn thành vệt lấm tấm
+        col += refl * bright * film * k * conf * (1.0f - satR) * 0.04f;                               // đèn thành vệt lấm tấm
         if (farW > 0.01f) {
             float rad = size.y * 0.0018f * (0.6f + rough) * max(p.blur, 0.3f);
             float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
@@ -453,7 +460,7 @@ float mapFade(float2 uv, constant Params &p) {
             float farSat = (farMax - farMin) / max(farMax, 1e-3f);
             // Giảm riêng phản chiếu xa trắng bạc, nguyên nhân tạo vệt trắng đục lớn trên đường.
             float farWhite = smoothstep(0.58f, 0.88f, farLum) * (1.0f - smoothstep(0.08f, 0.24f, farSat));
-            float farGate = 1.0f - 0.65f * farWhite;
+            float farGate = 1.0f - 0.88f * farWhite;
             float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.20f, p.puddleMax + 0.24f);
             kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate * farGate;
             col = mix(col, farRefl, saturate(min(kf, 0.16f)));

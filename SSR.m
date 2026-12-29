@@ -880,6 +880,9 @@ static int chooseDepth(void) {
     return best;
 }
 
+// để menu ENB biết bản SSR này tắt/bật được
+__attribute__((used, visibility("default"))) int SSR_MenuSwitch = 1;
+
 static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     gFrame++;
     if (gFrame % 120 == 1) { reloadConfig(); hookWeather(); }
@@ -913,6 +916,8 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
         SSRLog(@"depth=%lux%lu draws=%u vp=%.0fx%.0f snapshot=%d reversed=%d",
                (unsigned long)depth.width, (unsigned long)depth.height, info.draws, info.vpW, info.vpH, snap, info.rev);
     }
+
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"fxSSROff"]) return;   // tắt từ menu ENB
 
     id<MTLTexture> color = drawable.texture;
     if (!depth || !color || color.isFramebufferOnly || !(color.usage & MTLTextureUsageShaderWrite)) return;

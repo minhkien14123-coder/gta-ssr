@@ -427,7 +427,8 @@ float mapFade(float2 uv, constant Params &p) {
         float hueKeep = 1.0f - smoothstep(0.12f, 0.45f, satR);
         k *= mix(0.10f + 0.90f * hueKeep, 1.0f, colorGate);
 
-        float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.6f + 0.4f * film) * (1.0f - cover));
+        // Không tự phủ lớp tối lên mặt đường: chỉ giữ màu nền gốc làm điểm xuất phát.
+        float3 col = base.rgb;
         col = mix(col, refl, min(k, 0.38f));
         col = mix(col, sky, 0.14f * puddleMask * road * (1.0f - conf) * (1.0f - farW) * (1.0f - cover));   // tia trượt: vũng vẫn ánh trời
         float bright = smoothstep(0.78f, 1.0f, max(refl.r, max(refl.g, refl.b)));
@@ -449,6 +450,10 @@ float mapFade(float2 uv, constant Params &p) {
             kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate;
             col = mix(col, sum / ws, saturate(min(kf, 0.30f)));
         }
+        // Chặn SSR tạo mảng đen: độ sáng đầu ra không được thấp hơn 92% nền gốc.
+        float baseLum = max(luma(base.rgb), 0.015f);
+        float outLum = luma(col);
+        if (outLum < baseLum * 0.92f) col *= (baseLum * 0.92f) / max(outLum, 0.001f);
         // Không phủ SSR trực tiếp lên thân xe; chỉ lấy màu sơn làm ảnh phản chiếu trong vũng.
         dst.write(float4(col, base.a), gid);
     }

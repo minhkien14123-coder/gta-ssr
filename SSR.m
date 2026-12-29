@@ -53,7 +53,7 @@ static SSRParams gCfg = {
     .darken = 0.28f,
     .rough = 0.95f,
     .blur = 0.20f,
-    .streak = 3.0f,
+    .streak = 1.0f,
     .paintMax = 0.30f,
     .thickness = 0.25f,
     .mapL = 0.0f, .mapR = 0.0f, .mapT = 1.0f,
@@ -391,29 +391,27 @@ float mapFade(float2 uv, constant Params &p) {
             for (int i = -3; i <= 3; ++i) {
                 float w = 4.0f - abs(float(i));
                 float n = fract(jit2 + float(i) * 0.618034f);
-                float2 o = float2((n - 0.5f) * rad * 0.55f, (float(i) + jit2 - 0.5f) * 0.22f * rad * st);
+                float2 o = float2((n - 0.5f) * rad * 0.45f, (float(i) + jit2 - 0.5f) * 0.14f * rad);
                 sum += src.sample(smp, hitUV + (o + microScatter) / size, level(lod)).rgb * w;
                 ws += w;
             }
-            refl = mix(base.rgb * 0.72f, sum / ws, conf);
+            float3 nearCol = sum / ws;
+            nearCol *= 1.0f - 0.35f * smoothstep(0.65f, 0.95f, luma(nearCol));
+            refl = mix(base.rgb * 0.78f, nearCol, conf);
         }
         // xa thì nhạt màu; gần (xe) giữ nguyên màu sơn
         refl = mix(float3(luma(refl)), refl, mix(1.0f, 0.7f, smoothstep(2.0f, 12.0f, travel)));
 
         float cosT = saturate(dot(N, -V));
         float fres = pow(1.0f - cosT, 5.0f);
-        float k = min((0.02f + 0.98f * fres) * p.intensity + 0.03f, mix(0.42f, p.puddleMax + 0.26f, puddle));
-        k = max(k, 0.42f * puddleMask * min(p.intensity, 1.75f) / 1.75f);        // vũng: luôn đủ bóng dù nhìn từ trên xuống
-        k *= smoothstep(0.12f, 0.55f, travel);                                  // cho phép in xe nằm sát vũng
-        k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), mix(0.68f, 0.30f, saturate(p.rain))), 1.0f, puddle);   // đá lì, khe ướt bóng
-        k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
+        float k = min((0.01f + 0.65f * fres) * p.intensity, mix(0.10f, p.puddleMax, puddleMask));
+        k = max(k, 0.14f * puddleMask);
+        k *= smoothstep(0.12f, 0.55f, travel);
+        k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), mix(0.68f, 0.30f, saturate(p.rain))), 1.0f, puddle);
+        k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);
         float mxR = max(refl.r, max(refl.g, refl.b));
         float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
         float nearObj = conf * (1.0f - smoothstep(5.0f, 24.0f, travel));
-        // No extra near-object boost: avoid isolated car-color patches on slopes.
-        // Keep the base reflection only; suppress strongly saturated hits outside rain.
-        // Đang mưa: có thể phản chiếu vật gần trên đường ướt dù chưa nhận diện vũng.
-        // Tạnh mưa: wetCar = 0, nhưng puddleMask vẫn giữ phản chiếu ở các vũng còn tồn tại.
         float wetCar = saturate(max(wet, puddleMask * 0.85f) * nearObj * min(p.carRefl, 1.5f));
         float shadowGate = mix(smoothstep(0.08f, 0.22f, lum), 1.0f, smoothstep(0.02f, 0.30f, wetness));
         float water = max(puddleMask, saturate(p.rain) * 0.14f * film);
@@ -423,28 +421,29 @@ float mapFade(float2 uv, constant Params &p) {
         float hueKeep = 1.0f - smoothstep(0.12f, 0.45f, satR);
         k *= mix(0.10f + 0.90f * hueKeep, 1.0f, colorGate);
 
-        float3 col = base.rgb * (1.0f - p.darken * road * (0.18f + 0.82f * puddleMask) * (0.5f + 0.5f * film) * (1.0f - cover));
-        float gravelBreak = mix(0.10f + 0.90f * film, 0.38f + 0.62f * film, puddleMask);
-        col = mix(col, refl, min(k * gravelBreak, mix(0.20f, 0.52f, puddleMask)));
-        float bright = smoothstep(0.70f, 1.0f, max(refl.r, max(refl.g, refl.b)));
-        col += refl * bright * film * k * conf * (1.0f - satR);
+        float3 col = base.rgb * (1.0f - p.darken * road * puddleMask * (0.5f + 0.5f * film) * (1.0f - cover));
+        float gravelBreak = mix(0.05f + 0.95f * film, 0.25f + 0.75f * film, puddleMask);
+        col = mix(col, refl, min(k * gravelBreak, mix(0.08f, 0.24f, puddleMask)));
+        float bright = smoothstep(0.78f, 1.0f, max(refl.r, max(refl.g, refl.b)));
+        col += refl * bright * film * k * conf * (1.0f - satR) * 0.45f;
         if (farW > 0.01f) {
-            float rad = size.y * 0.0012f * (0.4f + rough) * max(p.blur, 0.15f);
+            float rad = size.y * 0.0010f * (0.4f + rough) * max(p.blur, 0.15f);
             float lod = clamp(log2(max(rad * 0.3f, 1.0f)), 0.0f, min(1.5f, top));
-            float2 ripple = float2(grad.x * 0.55f, grad.y * 1.65f) * p.rough * size.y * 0.032f * (1.0f - 0.45f * puddleMask);
+            float2 ripple = float2(grad.x * 0.45f, grad.y * 1.10f) * p.rough * size.y * 0.022f;
             float3 sum = float3(0.0f);
             float ws = 0.0f;
             for (int i = -3; i <= 3; ++i) {
                 float w = 4.0f - abs(float(i));
-                float2 o = float2((fract(jit2 + float(i) * 0.618034f) - 0.5f) * rad * 0.5f, (float(i) + jit2 - 0.5f) * rad * 0.5f);
+                float2 o = float2((fract(jit2 + float(i) * 0.618034f) - 0.5f) * rad * 0.4f, (float(i) + jit2 - 0.5f) * rad * 0.4f);
                 sum += src.sample(smp, farUV + (o + ripple) / size, level(lod)).rgb * w;
                 ws += w;
             }
-            float gravelBreakFar = mix(0.08f + 0.92f * film, 0.35f + 0.65f * film, puddleMask);
-            float inWater = max(puddleMask, saturate(p.rain) * 0.15f * film);
-            float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.06f, p.puddleMax + 0.10f);
-            kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate * gravelBreakFar;
-            col = mix(col, sum / ws, saturate(min(kf, mix(0.18f, 0.52f, puddleMask))));
+            float3 farCol = sum / ws;
+            farCol *= 1.0f - 0.42f * smoothstep(0.55f, 0.90f, luma(farCol));
+            float gravelBreakFar = 0.20f + 0.80f * film;
+            float kf = min((0.01f + 0.55f * fres) * p.intensity, p.puddleMax);
+            kf *= farW * road * puddleMask * min(p.cityRefl, 2.0f) * shadowGate * gravelBreakFar;
+            col = mix(col, farCol, saturate(min(kf, 0.18f)));
         }
         // Không phủ SSR trực tiếp lên thân xe; chỉ lấy màu sơn làm ảnh phản chiếu trong vũng.
         dst.write(float4(col, base.a), gid);

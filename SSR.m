@@ -431,10 +431,10 @@ float mapFade(float2 uv, constant Params &p) {
         float3 col = base.rgb;
         col = mix(col, refl, min(k, 0.38f));
         col = mix(col, sky, 0.14f * puddleMask * road * (1.0f - conf) * (1.0f - farW) * (1.0f - cover));   // tia trượt: vũng vẫn ánh trời
-        float bright = smoothstep(0.78f, 1.0f, max(refl.r, max(refl.g, refl.b)));
-        col += refl * bright * film * k * conf * (1.0f - satR) * 0.45f;                               // đèn thành vệt lấm tấm
+        float bright = smoothstep(0.88f, 1.0f, max(refl.r, max(refl.g, refl.b)));
+        col += refl * bright * film * k * conf * (1.0f - satR) * 0.18f;                               // đèn thành vệt lấm tấm
         if (farW > 0.01f) {
-            float rad = size.y * 0.0028f * (0.6f + rough) * max(p.blur, 0.3f);
+            float rad = size.y * 0.0018f * (0.6f + rough) * max(p.blur, 0.3f);
             float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
             float2 ripple = float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.012f;
             float3 sum = float3(0.0f);
@@ -446,9 +446,17 @@ float mapFade(float2 uv, constant Params &p) {
                 ws += w;
             }
             float inWater = max(puddleMask, saturate(p.rain) * (0.45f + 0.25f * film));     // đang mưa: đường ướt cũng ánh nhẹ
+            float3 farRefl = sum / max(ws, 1e-3f);
+            float farLum = luma(farRefl);
+            float farMax = max(farRefl.r, max(farRefl.g, farRefl.b));
+            float farMin = min(farRefl.r, min(farRefl.g, farRefl.b));
+            float farSat = (farMax - farMin) / max(farMax, 1e-3f);
+            // Giảm riêng phản chiếu xa trắng bạc, nguyên nhân tạo vệt trắng đục lớn trên đường.
+            float farWhite = smoothstep(0.58f, 0.88f, farLum) * (1.0f - smoothstep(0.08f, 0.24f, farSat));
+            float farGate = 1.0f - 0.65f * farWhite;
             float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.20f, p.puddleMax + 0.24f);
-            kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate;
-            col = mix(col, sum / ws, saturate(min(kf, 0.30f)));
+            kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate * farGate;
+            col = mix(col, farRefl, saturate(min(kf, 0.16f)));
         }
         // Chặn SSR tạo mảng đen: độ sáng đầu ra không được thấp hơn 92% nền gốc.
         float baseLum = max(luma(base.rgb), 0.015f);

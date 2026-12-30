@@ -93,7 +93,7 @@ static NSString *shaderSource(void) {
             float3 q3 = float3(dot(car.box[i].r0, P1), dot(car.box[i].r1, P1), dot(car.box[i].r2, P1));
             float2 mid = (car.box[i].bmin.xy + car.box[i].bmax.xy) * 0.5f;
             float2 ext = (car.box[i].bmax.xy - car.box[i].bmin.xy) * 0.5f;
-            float2 away = max(abs(q3.xy - mid) - ext * 0.88f, float2(0.0f));
+            float2 away = max(abs(q3.xy - mid) - ext * 0.72f, float2(0.0f));
             float inside = 1.0f - smoothstep(0.00f, 0.20f, length(away));
             float h = q3.z - car.box[i].bmin.z;
             float body = smoothstep(0.25f, 0.45f, h) * (1.0f - smoothstep(car.box[i].bmax.z - car.box[i].bmin.z + 0.20f, car.box[i].bmax.z - car.box[i].bmin.z + 0.40f, h));
@@ -181,6 +181,18 @@ float mapFade(float2 uv, constant Params &p) {
         if (isSky(z0, p)) return;
         float L0 = linDepth(z0, p);
         if (p.debug == 1u) { dst.write(float4(float3(fract(L0 * 0.1f)), 1.0f), gid); return; }
+        // Early color rejection: avoid four depth/normal samples for dark or highly
+        // saturated pixels (foliage, sky remnants, vivid vehicle paint).
+        float4 baseSample = src.read(gid);
+        half3 base = half3(baseSample.rgb);
+        half lum = half(dot(base, half3(0.299h, 0.587h, 0.114h)));
+        float wetness = max(max(saturate(p.rain), saturate(p.pwet)), saturate(p.dryPuddle));
+        half baseMax = max(base.r, max(base.g, base.b));
+        half baseMin = min(base.r, min(base.g, base.b));
+        half sat = (baseMax - baseMin) / max(baseMax, half(1e-3f));
+        if (p.debug == 0u &&
+            (float(lum) < mix(0.15f, 0.012f, smoothstep(0.02f, 0.30f, wetness)) || float(sat) > 0.58f)) return;
+
         float3 P = viewPos(uv, L0, p);
 
         float2 vp = float2(p.vpW, p.vpH);
@@ -199,23 +211,20 @@ float mapFade(float2 uv, constant Params &p) {
         if (dot(N, V) > 0.0f) N = -N;
         if (p.debug == 2u) { dst.write(float4(N * 0.5f + 0.5f, 1.0f), gid); return; }
 
-        float4 base = src.read(gid);
-        float lum = luma(base.rgb);
-        float wetness = max(max(saturate(p.rain), saturate(p.pwet)), saturate(p.dryPuddle));
-        if (lum < mix(0.15f, 0.012f, smoothstep(0.02f, 0.30f, wetness)) && p.debug == 0u) return;
-        float mx = max(base.r, max(base.g, base.b));
-        float sat = (mx - min(base.r, min(base.g, base.b))) / max(mx, 1e-3f);
+        // base/lum/sat were loaded before posAt() for the early-out above.
+        float lumF = float(lum);
+        float satF = float(sat);
         float flatK = smoothstep(0.72f, 0.90f, N.y);
-        if (sat > 0.30f && lum < 0.40f && flatK > 0.5f) {
+        if (satF > 0.30f && lumF < 0.40f && flatK > 0.5f) {
             float side = max(linDepth(rawDepth(dep, float2(0.12f, uv.y), p), p), linDepth(rawDepth(dep, float2(0.88f, uv.y), p), p));
             float ground = 1.0f - smoothstep(0.03f, 0.10f, (side - L0) / side);          // nóc xe gần hơn đường hai bên: bỏ
-            sat *= mix(1.0f, smoothstep(0.15f, 0.40f, lum), ground);
+            satF *= mix(1.0f, smoothstep(0.15f, 0.40f, lumF), ground);
         }
-        float road = flatK * (1.0f - smoothstep(0.30f, 0.55f, sat)) * (1.0f - smoothstep(0.55f, 0.80f, lum))
+        float road = flatK * (1.0f - smoothstep(0.30f, 0.55f, satF)) * (1.0f - smoothstep(0.55f, 0.80f, lumF))
                    * (1.0f - smoothstep(35.0f, 80.0f, L0));
         float paint = (1.0f - flatK) * smoothstep(-0.2f, 0.1f, N.y) * (1.0f - smoothstep(16.0f, 32.0f, L0))
-                    * smoothstep(0.02f, 0.10f, sat + lum) * step(0.001f, p.paintMax);
-        float wetRoad = flatK * (1.0f - smoothstep(0.85f, 0.97f, lum)) * (1.0f - smoothstep(45.0f, 90.0f, L0));
+                    * smoothstep(0.02f, 0.10f, satF + lumF) * step(0.001f, p.paintMax);
+        float wetRoad = flatK * (1.0f - smoothstep(0.85f, 0.97f, lumF)) * (1.0f - smoothstep(45.0f, 90.0f, L0));
         road = mix(road, max(road, wetRoad), smoothstep(0.02f, 0.30f, p.rain));
         float cover = 0.0f;
         if (car.cam.w > 0.5f) {
@@ -250,7 +259,7 @@ float mapFade(float2 uv, constant Params &p) {
         // hạt đường: chỗ trũng đọng màng nước (phản chiếu), đầu đá nhô lên thì lì
         float2 tx = max(1.0f, size.y / 720.0f) / size;
         float avg = luma(src.sample(smp, uv, level(min(3.0f, top))).rgb);
-        float grain = (lum - avg) / (avg + 0.05f);
+        float grain = (lumF - avg) / (avg + 0.05f);
         float film = 1.0f - smoothstep(-0.12f, 0.22f, grain);
         float2 grad = float2(
             luma(src.sample(smp, uv + float2(tx.x, 0.0f), level(0.0f)).rgb) - luma(src.sample(smp, uv - float2(tx.x, 0.0f), level(0.0f)).rgb),
@@ -288,10 +297,34 @@ float mapFade(float2 uv, constant Params &p) {
         // Vũng của game nằm ở chỗ khác vũng tự sinh: nhận thêm mảng sáng, mịn hơn mặt đường quanh nó (bóng cây thì tối nên không dính).
         if (p.gamePuddle > 0.5f && soak > 0.0f && flatK > 0.5f) {
             float around = luma(src.sample(smp, uv, level(min(8.0f, top))).rgb);
-            float shine = smoothstep(0.08f, 0.30f, (wide - around) / (around + 0.03f));
-            float smoothK = 1.0f - smoothstep(0.08f, 0.22f, fabs(lum - wide) / (wide + 0.05f));
-            float notPaint = (1.0f - smoothstep(0.65f, 0.80f, lum)) * (1.0f - smoothstep(0.30f, 0.50f, sat));
+            float shine = smoothstep(0.04f, 0.24f, (wide - around) / (around + 0.03f));
+            float smoothK = 1.0f - smoothstep(0.08f, 0.25f, fabs(lumF - wide) / (wide + 0.05f));
+            float notPaint = (1.0f - smoothstep(0.65f, 0.80f, lumF)) * (1.0f - smoothstep(0.30f, 0.50f, satF));
             puddle = max(puddle, shine * smoothK * notPaint);
+
+            // Dưới gầm xe, bóng tối có thể che mất tín hiệu sáng của vũng game.
+            // Lấy mẫu lân cận để duy trì mặt nạ vũng liên tục khi xe đi qua.
+            if (cover > 0.0f) {
+                float2 puddleStep = float2(max(3.0f, size.y * 0.007f)) / size;
+                const float2 gamePuddleDirs[4] = {
+                    float2(-1.0f, 0.0f), float2(1.0f, 0.0f),
+                    float2(0.0f, -1.0f), float2(0.0f, 1.0f)
+                };
+                float nearbyGamePuddle = 0.0f;
+                for (int gi = 0; gi < 4; ++gi) {
+                    float2 guv = clamp(uv + gamePuddleDirs[gi] * puddleStep,
+                                      float2(0.002f), float2(0.998f));
+                    float3 gc = src.sample(smp, guv, level(min(8.0f, top))).rgb;
+                    float gl = luma(gc);
+                    float gs = (max(gc.r, max(gc.g, gc.b)) - min(gc.r, min(gc.g, gc.b))) / (max(gc.r, max(gc.g, gc.b)) + 0.02f);
+                    float gshine = smoothstep(0.04f, 0.24f, (wide - gl) / (gl + 0.03f));
+                    float gsmooth = 1.0f - smoothstep(0.08f, 0.25f, fabs(gl - wide) / (wide + 0.05f));
+                    float gnotPaint = (1.0f - smoothstep(0.65f, 0.80f, gl)) *
+                                      (1.0f - smoothstep(0.30f, 0.50f, gs));
+                    nearbyGamePuddle = max(nearbyGamePuddle, gshine * gsmooth * gnotPaint);
+                }
+                puddle = max(puddle, nearbyGamePuddle * smoothstep(0.0f, 0.75f, cover));
+            }
         }
         puddle *= max(soak, saturate(p.dryPuddle));
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
@@ -366,11 +399,11 @@ float mapFade(float2 uv, constant Params &p) {
             // Loại va chạm quá gần: không phản chiếu lốp và ống xả.
             // SSR không có Material-ID: không được loại sơn đen/trắng/bạc chỉ vì ít bão hoà.
             // Dùng bộ lọc mềm: màu có sắc độ được ưu tiên, màu trung tính vẫn được giữ lại.
-            float3 target = src.sample(smp, hitUV, level(0.0f)).rgb;
-            float tMax = max(target.r, max(target.g, max(target.b, 0.0f)));
-            float tMin = min(target.r, min(target.g, target.b));
+            half3 target = half3(src.sample(smp, hitUV, level(0.0f)).rgb);
+            float tMax = float(max(target.r, max(target.g, max(target.b, half(0.0f)))));
+            float tMin = float(min(target.r, min(target.g, target.b)));
             float targetSat = (tMax - tMin) / max(tMax, 1e-3f);
-            float targetLum = luma(target);
+            float targetLum = luma(float3(target));
             float chromaWeight = mix(0.75f, 0.20f, smoothstep(0.12f, 0.45f, targetSat));
             // Khi mưa, giữ lại sắc độ sơn xe để màu xe hiện rõ hơn trong phản chiếu.
             // Khi khô, vẫn dùng bộ lọc cũ để tránh đốm màu giả trên đường.
@@ -390,12 +423,12 @@ float mapFade(float2 uv, constant Params &p) {
             float fz = rawDepth(dep, farUV, p);
             // Chỉ nhận hình học thật (nhà/cây/xe/NPC); bỏ hoàn toàn pixel bầu trời.
             float behind = isSky(fz, p) ? 0.0f : smoothstep(2.0f, 8.0f, linDepth(fz, p) - L0);
-            farW = inside * behind * (1.0f - smoothstep(0.05f, 0.60f, conf)) * (1.0f - 0.75f * cover);
+            farW = inside * behind * (1.0f - smoothstep(0.05f, 0.60f, conf)) * (1.0f - 0.15f * cover);
         }
         if (conf <= 0.01f && farW <= 0.01f && puddleMask <= 0.01f) return;
 
         // Không lấy màu bầu trời làm ảnh phản chiếu nền.
-        float3 refl = float3(0.0f);
+        half3 refl = half3(0.0h);
         if (conf > 0.0f) {
             float scale = p.blur * size.y / 720.0f;
             float rad = onRoad ? (1.0f + travel * 2.5f) * rough : 0.7f + travel * 0.25f;
@@ -404,20 +437,21 @@ float mapFade(float2 uv, constant Params &p) {
             float st = onRoad ? p.streak : 1.0f;
             // hạt đường xé vụn hình phản chiếu, chủ yếu theo chiều dọc
             float2 wobble = onRoad ? float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.022f : float2(0.0f);
-            float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
-            float3 sum = float3(0.0f);
+            float lod = clamp(log2(max(rad * 0.7f, 1.0f)) + 0.5f, 0.0f, top);
+            half3 sum = half3(0.0h);
             float ws = 0.0f;
-            for (int i = -4; i <= 4; ++i) {
-                float w = 5.0f - abs(float(i));
+            for (int i = -2; i <= 2; ++i) {
+                float w = 3.0f - abs(float(i));
                 float n = fract(jit2 + float(i) * 0.618034f);
                 float2 o = float2((n - 0.5f) * rad * 0.9f, (float(i) + jit2 - 0.5f) * 0.25f * rad * st);
-                sum += src.sample(smp, hitUV + (o + wobble) / size, level(lod)).rgb * w;
+                sum += half3(src.sample(smp, hitUV + (o + wobble) / size, level(lod)).rgb) * half(w);
                 ws += w;
             }
-            refl = sum / max(ws, 1e-3f);
+            refl = sum / half(max(ws, 1e-3f));
         }
         // xa thì nhạt màu; gần (xe) giữ nguyên màu sơn
-        refl = mix(float3(luma(refl)), refl, mix(1.0f, 0.7f, smoothstep(2.0f, 12.0f, travel)));
+        refl = half3(mix(float3(luma(float3(refl))), float3(refl), mix(1.0f, 0.7f, smoothstep(2.0f, 12.0f, travel))));
+        float3 reflF = float3(refl);
 
         float cosT = saturate(dot(N, -V));
         float fres = pow(1.0f - cosT, 5.0f);
@@ -426,11 +460,11 @@ float mapFade(float2 uv, constant Params &p) {
         k *= smoothstep(0.12f, 0.55f, travel);                                  // cho phép in xe nằm sát vũng
         k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), mix(0.68f, 0.30f, saturate(p.rain))), 1.0f, puddle);   // đá lì, khe ướt bóng
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
-        float mxR = max(refl.r, max(refl.g, refl.b));
-        float satR = (mxR - min(refl.r, min(refl.g, refl.b))) / max(mxR, 1e-3f);
+        float mxR = max(reflF.r, max(reflF.g, reflF.b));
+        float satR = (mxR - min(reflF.r, min(reflF.g, reflF.b))) / max(mxR, 1e-3f);
         // Chặn riêng phản chiếu sáng gần như trắng ở cả nhánh SSR chính,
         // không chỉ nhánh farW; vẫn giữ các phản chiếu có màu của đèn/cây/xe.
-        float reflLum = luma(refl);
+        float reflLum = luma(reflF);
         float neutralBright = smoothstep(0.32f, 0.68f, reflLum) * (1.0f - smoothstep(0.07f, 0.22f, satR));
         float neutralGate = 1.0f - 0.78f * neutralBright;
         float nearObj = conf * (1.0f - smoothstep(5.0f, 24.0f, travel));
@@ -439,10 +473,10 @@ float mapFade(float2 uv, constant Params &p) {
         // Đang mưa: có thể phản chiếu vật gần trên đường ướt dù chưa nhận diện vũng.
         // Tạnh mưa: wetCar = 0, nhưng puddleMask vẫn giữ phản chiếu ở các vũng còn tồn tại.
         float wetCar = saturate(max(wet, puddleMask * 0.85f) * nearObj * min(p.carRefl, 1.5f));
-        float shadowGate = mix(smoothstep(0.08f, 0.22f, lum), 1.0f, smoothstep(0.02f, 0.30f, wetness));
+        float shadowGate = mix(smoothstep(0.08f, 0.22f, lumF), 1.0f, smoothstep(0.02f, 0.30f, wetness));
         float water = max(puddleMask, saturate(p.rain) * 0.72f);                 // đang mưa: cả đường ướt đều in bóng, vũng rõ nhất
         k *= 1.0f + 0.75f * nearObj * max(puddleMask, saturate(p.rain));   // xe và vật gần: đậm hơn khi có nước
-        k *= road * max(water, wetCar) * smoothstep(0.0f, 0.35f, conf) * (1.0f - 0.75f * cover) * shadowGate;
+        k *= road * max(water, wetCar) * smoothstep(0.0f, 0.35f, conf) * (1.0f - 0.15f * cover) * shadowGate;
         // Saturated hits on dry road are unreliable without material IDs.
         float colorGate = max(smoothstep(0.02f, 0.30f, p.rain), max(puddleMask, nearObj) * 0.90f);
         float hueKeep = 1.0f - smoothstep(0.12f, 0.45f, satR);
@@ -450,26 +484,26 @@ float mapFade(float2 uv, constant Params &p) {
         k *= neutralGate;  // giảm vệt trắng bạc do phản chiếu trung tính quá sáng
 
         // Không tự phủ lớp tối lên mặt đường: chỉ giữ màu nền gốc làm điểm xuất phát.
-        float3 col = base.rgb;
-        col = mix(col, refl, min(k, 0.38f));
+        half3 col = base;
+        col = half3(mix(float3(col), reflF, min(k, 0.38f)));
         // Không trộn bầu trời/mây vào mặt đường khi tia SSR không tìm thấy vật thể.
-        float bright = smoothstep(0.88f, 1.0f, max(refl.r, max(refl.g, refl.b)));
-        col += refl * bright * film * k * conf * (1.0f - satR) * 0.04f;                               // đèn thành vệt lấm tấm
+        float bright = smoothstep(0.88f, 1.0f, max(reflF.r, max(reflF.g, reflF.b)));
+        col += half3(reflF * bright * film * k * conf * (1.0f - satR) * 0.04f);                               // đèn thành vệt lấm tấm
         if (farW > 0.01f) {
             float rad = size.y * 0.0018f * (0.6f + rough) * max(p.blur, 0.3f);
-            float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
+            float lod = clamp(log2(max(rad * 0.7f, 1.0f)) + 0.7f, 0.0f, top);
             float2 ripple = float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.012f;
-            float3 sum = float3(0.0f);
+            half3 sum = half3(0.0h);
             float ws = 0.0f;
-            for (int i = -3; i <= 3; ++i) {
-                float w = 4.0f - abs(float(i));
+            for (int i = -1; i <= 1; ++i) {
+                float w = 2.0f - abs(float(i));
                 float2 o = float2((fract(jit2 + float(i) * 0.618034f) - 0.5f) * rad, (float(i) + jit2 - 0.5f) * rad * 0.8f);
-                sum += src.sample(smp, farUV + (o + ripple) / size, level(lod)).rgb * w;
+                sum += half3(src.sample(smp, farUV + (o + ripple) / size, level(lod)).rgb) * half(w);
                 ws += w;
             }
             float inWater = max(puddleMask, saturate(p.rain) * (0.45f + 0.25f * film));     // đang mưa: đường ướt cũng ánh nhẹ
-            float3 farRefl = sum / max(ws, 1e-3f);
-            float farLum = luma(farRefl);
+            half3 farRefl = sum / half(max(ws, 1e-3f));
+            float farLum = luma(float3(farRefl));
             float farMax = max(farRefl.r, max(farRefl.g, farRefl.b));
             float farMin = min(farRefl.r, min(farRefl.g, farRefl.b));
             float farSat = (farMax - farMin) / max(farMax, 1e-3f);
@@ -478,14 +512,14 @@ float mapFade(float2 uv, constant Params &p) {
             float farGate = 1.0f - 0.88f * farWhite;
             float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.20f, p.puddleMax + 0.24f);
             kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate * farGate;
-            col = mix(col, farRefl, saturate(min(kf, 0.16f + 0.12f * puddleMask)));   // trong vũng cho nhà, cây rõ hơn
+            col = half3(mix(float3(col), float3(farRefl), saturate(min(kf, 0.16f + 0.12f * puddleMask))));   // trong vũng cho nhà, cây rõ hơn
         }
         // Chặn SSR tạo mảng đen: độ sáng đầu ra không được thấp hơn 92% nền gốc.
-        float baseLum = max(luma(base.rgb), 0.015f);
-        float outLum = luma(col);
-        if (outLum < baseLum * 0.92f) col *= (baseLum * 0.92f) / max(outLum, 0.001f);
+        float baseLum = max(luma(float3(base)), 0.015f);
+        float outLum = luma(float3(col));
+        if (outLum < baseLum * 0.92f) col *= half((baseLum * 0.92f) / max(outLum, 0.001f));
         // Không phủ SSR trực tiếp lên thân xe; chỉ lấy màu sơn làm ảnh phản chiếu trong vũng.
-        dst.write(float4(col, base.a), gid);
+        dst.write(float4(float3(col), baseSample.a), gid);
     }
 
     kernel void ssr_gbuf(texture2d<float, access::sample> g [[texture(0)]],
@@ -791,14 +825,20 @@ static void readCars(void) {
 }
 
 static void weatherScript(void) {
+    unsigned carTick = 0;
     for (;;) {
         sInit(HASH_GET_RAIN_LEVEL);
         const uint64_t *r = sCall();
         float v = 0.0f;
         if (r) memcpy(&v, r, sizeof(v));
         gGameRain = MAX(0.0f, MIN(1.0f, v));
-        readCars();
-        sWait(0);
+        // Vehicle enumeration/native transforms are the expensive CPU path.
+        // Keep the existing mv compensation and refresh boxes every ~32 ms.
+        if (++carTick >= 2u) {
+            carTick = 0;
+            readCars();
+        }
+        sWait(16);
     }
 }
 

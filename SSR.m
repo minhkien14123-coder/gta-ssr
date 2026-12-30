@@ -1,3 +1,5 @@
+// SSR.m v18: debug=4..7 xem màu, debug=8..11 xem kênh alpha của 4 ảnh G-buffer (để tìm mặt nạ vũng của game).
+// SSR.m v17: tạnh mưa vũng vẫn in xe, cây, nhà lâu hơn (ssr.ini: drytime=giây, mặc định 600); nhận thêm vũng sáng của game (gamepuddle=0 để tắt).
 // SSR.m v16: vũng neo theo toạ độ thế giới (không mất khi xe chạy vào); phản chiếu xe sát vũng; đang mưa in nhà, cây, xe NPC trên cả mặt đường ướt, kể cả ban đêm.
 // SSR.m v15: hết nhận bóng cây thành vũng nước lúc trời khô (vũng chỉ có khi đường còn ướt; ssr.ini drypuddle=1 để như cũ).
 // SSR.m v14: khóa chặt vùng gầm/cản sau xe, chặn SSR đè lên bóng tối mặt đường và tia va chạm gần.
@@ -42,6 +44,8 @@ typedef struct {
     float cityRefl;                  // độ rõ nhà cửa/cây cối trong vũng (0 = tắt)
     float worldPuddle;               // 1 = vũng cố định theo toạ độ game (cần ScriptHookV), 0 = dò từ ảnh như cũ
     float dryPuddle;                 // 1 = vẫn dò vũng khi đường khô (dễ nhầm bóng cây)
+    float pwet;                      // nước còn đọng trong vũng, khô chậm hơn mặt đường
+    float gamePuddle;                // 1 = nhận thêm mảng nước sáng mà game đang vẽ
 } SSRParams;
 
 static SSRParams gCfg = {
@@ -60,7 +64,9 @@ static SSRParams gCfg = {
     .carRefl = 1.05f,
     .cityRefl = 1.0f,
     .worldPuddle = 1.0f,
+    .gamePuddle = 1.0f,
 };
+static float gDryTime = 600.0f, gPud;   // thời gian vũng khô hẳn (giây), mức nước còn trong vũng
 static float    gFov = 55.0f;
 static uint32_t gSteps = 24;
 
@@ -73,7 +79,7 @@ static NSString *shaderSource(void) {
         uint reversedZ; uint steps; uint debug;
         float vpW; float vpH;
         float intensity; float roadMax; float puddleMax; float puddleAmount; float darken; float rough; float blur; float streak; float paintMax; float thickness; float rain;
-        float mapL; float mapR; float mapT; float carRefl; float cityRefl; float worldPuddle; float dryPuddle;
+        float mapL; float mapR; float mapT; float carRefl; float cityRefl; float worldPuddle; float dryPuddle; float pwet; float gamePuddle;
     };
     constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     struct Box { float4 r0; float4 r1; float4 r2; float4 bmin; float4 bmax; };
@@ -195,7 +201,7 @@ float mapFade(float2 uv, constant Params &p) {
 
         float4 base = src.read(gid);
         float lum = luma(base.rgb);
-        float wetness = max(saturate(p.rain), saturate(p.dryPuddle));
+        float wetness = max(max(saturate(p.rain), saturate(p.pwet)), saturate(p.dryPuddle));
         if (lum < mix(0.15f, 0.012f, smoothstep(0.02f, 0.30f, wetness)) && p.debug == 0u) return;
         float mx = max(base.r, max(base.g, base.b));
         float sat = (mx - min(base.r, min(base.g, base.b))) / max(mx, 1e-3f);
@@ -278,7 +284,16 @@ float mapFade(float2 uv, constant Params &p) {
             float n = valueNoise(w / 4.5f) * 0.70f + valueNoise(w / 1.6f) * 0.30f;
             puddle = smoothstep(0.62f - p.puddleAmount * 0.40f, 0.74f - p.puddleAmount * 0.40f, n);
         }
-        puddle *= max(smoothstep(0.02f, 0.30f, p.rain), saturate(p.dryPuddle));
+        float soak = smoothstep(0.02f, 0.30f, max(p.rain, p.pwet));
+        // Vũng của game nằm ở chỗ khác vũng tự sinh: nhận thêm mảng sáng, mịn hơn mặt đường quanh nó (bóng cây thì tối nên không dính).
+        if (p.gamePuddle > 0.5f && soak > 0.0f && flatK > 0.5f) {
+            float around = luma(src.sample(smp, uv, level(min(8.0f, top))).rgb);
+            float shine = smoothstep(0.08f, 0.30f, (wide - around) / (around + 0.03f));
+            float smoothK = 1.0f - smoothstep(0.08f, 0.22f, fabs(lum - wide) / (wide + 0.05f));
+            float notPaint = (1.0f - smoothstep(0.65f, 0.80f, lum)) * (1.0f - smoothstep(0.30f, 0.50f, sat));
+            puddle = max(puddle, shine * smoothK * notPaint);
+        }
+        puddle *= max(soak, saturate(p.dryPuddle));
         if (p.debug == 3u) { dst.write(float4(paint, road * (1.0f - puddle), road * puddle, 1.0f), gid); return; }
         bool onRoad = road > paint;
         float wet = saturate(p.rain) * min(p.carRefl, 1.5f);                 // Khi đang mưa: cho phép phản chiếu trên mặt đường ướt, không cần có vũng.
@@ -463,7 +478,7 @@ float mapFade(float2 uv, constant Params &p) {
             float farGate = 1.0f - 0.88f * farWhite;
             float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.20f, p.puddleMax + 0.24f);
             kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate * farGate;
-            col = mix(col, farRefl, saturate(min(kf, 0.16f)));
+            col = mix(col, farRefl, saturate(min(kf, 0.16f + 0.12f * puddleMask)));   // trong vũng cho nhà, cây rõ hơn
         }
         // Chặn SSR tạo mảng đen: độ sáng đầu ra không được thấp hơn 92% nền gốc.
         float baseLum = max(luma(base.rgb), 0.015f);
@@ -471,6 +486,17 @@ float mapFade(float2 uv, constant Params &p) {
         if (outLum < baseLum * 0.92f) col *= (baseLum * 0.92f) / max(outLum, 0.001f);
         // Không phủ SSR trực tiếp lên thân xe; chỉ lấy màu sơn làm ảnh phản chiếu trong vũng.
         dst.write(float4(col, base.a), gid);
+    }
+
+    kernel void ssr_gbuf(texture2d<float, access::sample> g [[texture(0)]],
+                         texture2d<float, access::write>  dst [[texture(1)]],
+                         constant uint &alpha                 [[buffer(0)]],
+                         uint2 gid                            [[thread_position_in_grid]])
+    {
+        if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+        float2 uv = (float2(gid) + 0.5f) / float2(dst.get_width(), dst.get_height());
+        float4 c = g.sample(smp, uv, level(0.0f));
+        dst.write(float4(alpha != 0u ? float3(c.a) : c.rgb, 1.0f), gid);
     }
 
     // dò vệt mưa (lấy từ bản cũ): đếm các đường sáng mảnh trên lưới 96x54
@@ -525,7 +551,8 @@ typedef struct {
 } CandInfo;
 
 static id<MTLDevice>               gDev;
-static id<MTLComputePipelineState> gPSO, gProbe;
+static id<MTLComputePipelineState> gPSO, gProbe, gGbufPSO;
+static id<MTLTexture>              gGbuf[4], gGbufCopy;   // chỉ dùng khi debug>=4
 static id<MTLBuffer>               gProbeBuf[3];
 static int                         gRainMode = 0;             // 0 auto/vũng tự nhận diện, 1 bật, 2 tắt
 static volatile BOOL               gRaining;
@@ -647,6 +674,18 @@ static id h_rce(id self, SEL _c, MTLRenderPassDescriptor *d) {
             }
             os_unfair_lock_unlock(&gLock);
         }
+    }
+    // Pass dựng cảnh ghi nhiều ảnh cùng lúc (G-buffer): nhớ lại để xem khi debug>=4
+    if (gCfg.debug >= 4 && slot >= 0 && d.colorAttachments[2].texture) {
+        os_unfair_lock_lock(&gLock);
+        for (int i = 0; i < 4; i++) {
+            MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
+            id<MTLTexture> g = ca.texture;
+            if (!g || g.textureType != MTLTextureType2D || g.storageMode == MTLStorageModeMemoryless) continue;
+            if (ca.storeAction == MTLStoreActionDontCare) ca.storeAction = MTLStoreActionStore;
+            gGbuf[i] = g;
+        }
+        os_unfair_lock_unlock(&gLock);
     }
     id enc = o_rce(self, _c, d);
     if (enc && !gEncoderHooked) { hookEncoder(enc); gEncoderHooked = YES; }
@@ -856,6 +895,8 @@ static void reloadConfig(void) {
         else if ([k isEqualToString:@"car"]) gCfg.carRefl = MAX(0.0f, MIN(2.0f, v));
         else if ([k isEqualToString:@"worldpuddle"]) gCfg.worldPuddle = v > 0.5f ? 1.0f : 0.0f;
         else if ([k isEqualToString:@"drypuddle"]) gCfg.dryPuddle = MAX(0.0f, MIN(1.0f, v));
+        else if ([k isEqualToString:@"drytime"]) gDryTime = MAX(30.0f, MIN(3600.0f, v));
+        else if ([k isEqualToString:@"gamepuddle"]) gCfg.gamePuddle = v > 0.5f ? 1.0f : 0.0f;
         else if ([k isEqualToString:@"city"]) gCfg.cityRefl = MAX(0.0f, MIN(2.0f, v));
         else if ([k isEqualToString:@"fov"]) gFov = MAX(20.0f, MIN(110.0f, v));
         else if ([k isEqualToString:@"steps"]) gSteps = (uint32_t)MAX(8.0f, MIN(96.0f, v));
@@ -921,6 +962,30 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
 
     id<MTLTexture> color = drawable.texture;
     if (!depth || !color || color.isFramebufferOnly || !(color.usage & MTLTextureUsageShaderWrite)) return;
+    if (gCfg.debug >= 4 && gGbufPSO) {
+        uint32_t n = (gCfg.debug - 4) % 4, alpha = gCfg.debug >= 8;
+        os_unfair_lock_lock(&gLock);
+        id<MTLTexture> g = gGbuf[n];
+        os_unfair_lock_unlock(&gLock);
+        static uint32_t shown;
+        if (shown != gCfg.debug) {
+            shown = gCfg.debug;
+            SSRLog(@"gbuffer %u: %lux%lu format=%lu", n, (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.pixelFormat);
+        }
+        if (!g) return;
+        if (!(g.usage & MTLTextureUsageShaderRead)) {
+            if (!copyDepth(cb, g, &gGbufCopy)) return;
+            g = gGbufCopy;
+        }
+        id<MTLComputeCommandEncoder> ge = [cb computeCommandEncoder];
+        [ge setComputePipelineState:gGbufPSO];
+        [ge setTexture:g atIndex:0];
+        [ge setTexture:color atIndex:1];
+        [ge setBytes:&alpha length:sizeof(alpha) atIndex:0];
+        [ge dispatchThreadgroups:MTLSizeMake((color.width + 7) / 8, (color.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ge endEncoding];
+        return;
+    }
     NSProcessInfo *pi = NSProcessInfo.processInfo;
     if (pi.thermalState == NSProcessInfoThermalStateCritical) return;
 
@@ -933,6 +998,7 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     float dt = lastT > 0 ? (float)MIN(0.1, nowT - lastT) : 0.016f;
     lastT = nowT;
     gRain = gRainMode == 2 ? 0.0f : target > gRain ? MIN(target, gRain + dt / 3.0f) : MAX(target, gRain - dt / 90.0f);
+    gPud = gRainMode == 2 ? 0.0f : MAX(gRain, gPud - dt / gDryTime);   // vũng khô chậm hơn mặt đường
     BOOL probe = gRainMode == 0 && level < 0.0f && gProbe != nil;
     BOOL run = gRainMode != 2 || gCfg.debug != 0;
     if (!probe && !run) return;
@@ -968,6 +1034,7 @@ static void encodeSSR(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
 
     SSRParams p = gCfg;
     p.rain = gRain;
+    p.pwet = gPud;
     p.tanHalfFovY = tanf(gFov * (float)M_PI / 360.0f);
     p.aspect = (float)color.width / (float)color.height;
     float mapW = (p.mapR - p.mapL) * mapScale(p.aspect);   // chỉ co giãn bề rộng, giữ nguyên mép trái
@@ -1046,6 +1113,8 @@ static void install(void) {
     id<MTLFunction> fn = [lib newFunctionWithName:@"ssr"];
     if (fn) gPSO = [gDev newComputePipelineStateWithFunction:fn error:&err];
     if (!gPSO) { SSRLog(@"lỗi shader: %@", err); return; }
+    id<MTLFunction> gf = [lib newFunctionWithName:@"ssr_gbuf"];
+    if (gf) gGbufPSO = [gDev newComputePipelineStateWithFunction:gf error:&err];
     id<MTLFunction> pf = [lib newFunctionWithName:@"ssr_probe"];
     if (pf) gProbe = [gDev newComputePipelineStateWithFunction:pf error:&err];
     for (int i = 0; i < 3; i++)
@@ -1060,7 +1129,7 @@ static void install(void) {
     swizzle(k, @selector(presentDrawable:afterMinimumDuration:), (IMP)h_presentAfter, (IMP *)&o_presentAfter);
     [cb commit];
     gHooked = YES;
-    SSRLog(@"v16 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
+    SSRLog(@"v18 đã chạy trên %@ rain=%d (0=tự động 1=bật 2=tắt)", gDev.name, gRainMode);
 }
 
 __attribute__((constructor)) static void ssr_init(void) {

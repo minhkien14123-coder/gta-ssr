@@ -190,8 +190,7 @@ float mapFade(float2 uv, constant Params &p) {
         half baseMax = max(base.r, max(base.g, base.b));
         half baseMin = min(base.r, min(base.g, base.b));
         half sat = (baseMax - baseMin) / max(baseMax, half(1e-3f));
-        if (p.debug == 0u &&
-            (float(lum) < mix(0.15f, 0.012f, smoothstep(0.02f, 0.30f, wetness)) || float(sat) > 0.58f)) return;
+        if (p.debug == 0u && float(lum) < mix(0.15f, 0.012f, smoothstep(0.02f, 0.30f, wetness))) return;
 
         float3 P = viewPos(uv, L0, p);
 
@@ -491,7 +490,7 @@ float mapFade(float2 uv, constant Params &p) {
         col += half3(reflF * bright * film * k * conf * (1.0f - satR) * 0.04f);                               // đèn thành vệt lấm tấm
         if (farW > 0.01f) {
             float rad = size.y * 0.0018f * (0.6f + rough) * max(p.blur, 0.3f);
-            float lod = clamp(log2(max(rad * 0.7f, 1.0f)) + 0.7f, 0.0f, top);
+            float lod = clamp(log2(max(rad * 0.7f, 1.0f)), 0.0f, top);
             float2 ripple = float2(grad.x * 0.25f, grad.y) * rough * size.y * 0.012f;
             half3 sum = half3(0.0h);
             float ws = 0.0f;
@@ -508,11 +507,11 @@ float mapFade(float2 uv, constant Params &p) {
             float farMin = min(farRefl.r, min(farRefl.g, farRefl.b));
             float farSat = (farMax - farMin) / max(farMax, 1e-3f);
             // Giảm riêng phản chiếu xa trắng bạc, nguyên nhân tạo vệt trắng đục lớn trên đường.
-            float farWhite = smoothstep(0.58f, 0.88f, farLum) * (1.0f - smoothstep(0.08f, 0.24f, farSat));
-            float farGate = 1.0f - 0.88f * farWhite;
+            float farWhite = smoothstep(0.78f, 0.96f, farLum) * (1.0f - smoothstep(0.08f, 0.24f, farSat));
+            float farGate = 1.0f - 0.55f * farWhite;
             float kf = min((0.02f + 0.98f * fres) * p.intensity + 0.20f, p.puddleMax + 0.24f);
             kf *= farW * road * inWater * min(p.cityRefl, 2.0f) * shadowGate * farGate;
-            col = half3(mix(float3(col), float3(farRefl), saturate(min(kf, 0.16f + 0.12f * puddleMask))));   // trong vũng cho nhà, cây rõ hơn
+            col = half3(mix(float3(col), float3(farRefl), saturate(min(kf, 0.24f + 0.18f * puddleMask))));   // trong vũng cho nhà, cây rõ hơn
         }
         // Chặn SSR tạo mảng đen: độ sáng đầu ra không được thấp hơn 92% nền gốc.
         float baseLum = max(luma(float3(base)), 0.015f);

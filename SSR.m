@@ -258,8 +258,9 @@ float mapFade(float2 uv, constant Params &p) {
         // hạt đường: chỗ trũng đọng màng nước (phản chiếu), đầu đá nhô lên thì lì
         float2 tx = max(1.0f, size.y / 720.0f) / size;
         float avg = luma(src.sample(smp, uv, level(min(3.0f, top))).rgb);
-        float grain = (lumF - avg) / (avg + 0.05f);
-        float film = 1.0f - smoothstep(-0.06f, 0.10f, grain);
+        float fine = luma(src.sample(smp, uv, level(min(1.5f, top))).rgb);
+        float grain = (fine - avg) / (avg + 0.05f);
+        float film = 1.0f - smoothstep(-0.10f, 0.16f, grain);
         float2 grad = float2(
             luma(src.sample(smp, uv + float2(tx.x, 0.0f), level(0.0f)).rgb) - luma(src.sample(smp, uv - float2(tx.x, 0.0f), level(0.0f)).rgb),
             luma(src.sample(smp, uv + float2(0.0f, tx.y), level(0.0f)).rgb) - luma(src.sample(smp, uv - float2(0.0f, tx.y), level(0.0f)).rgb));
@@ -381,7 +382,7 @@ float mapFade(float2 uv, constant Params &p) {
         float conf = 0.0f;
         float hitL = 0.0f;
         for (uint i = 0u; i < p.steps; ++i) {
-            float f = (float(i) + 0.5f + jit * 0.5f) / float(p.steps);
+            float f = (float(i) + 0.5f + jit * 0.25f) / float(p.steps);
             float s = sMax * f * (0.35f + 0.65f * f);
             float L = 1.0f / mix(k0, k1, s);
             float2 q = a + ab * s;
@@ -475,7 +476,7 @@ float mapFade(float2 uv, constant Params &p) {
         float fres = pow(1.0f - cosT, 5.0f);
         float k = min((0.02f + 0.78f * fres) * p.intensity + 0.01f, mix(0.18f, p.puddleMax + 0.12f, puddle));
         k = max(k, 0.15f * max(puddleMask, saturate(p.rain) * 0.70f));           // sàn phản chiếu cho vũng/mặt đường ướt tối
-        k *= smoothstep(0.02f, 0.22f, travel);                                  // cho phép in xe nằm sát vũng
+        k *= smoothstep(0.05f, 0.28f, travel);                                  // cho phép in xe nằm sát vũng
         k *= mix(mix(1.0f, mix(0.20f, 1.30f, film), mix(0.68f, 0.30f, saturate(p.rain))), 1.0f, 0.50f * puddle);   // đá lì, khe ướt bóng
         k *= mix(0.35f * film, 1.0f / (1.0f + 0.04f * travel), conf);          // không trúng gì thì chỉ ánh trời rất nhẹ
         float mxR = max(reflF.r, max(reflF.g, reflF.b));
@@ -843,20 +844,16 @@ static void readCars(void) {
 }
 
 static void weatherScript(void) {
-    unsigned carTick = 0;
     for (;;) {
         sInit(HASH_GET_RAIN_LEVEL);
         const uint64_t *r = sCall();
         float v = 0.0f;
         if (r) memcpy(&v, r, sizeof(v));
         gGameRain = MAX(0.0f, MIN(1.0f, v));
-        // Vehicle enumeration/native transforms are the expensive CPU path.
-        // Keep the existing mv compensation and refresh boxes every ~32 ms.
-        if (++carTick >= 2u) {
-            carTick = 0;
-            readCars();
-        }
-        sWait(16);
+        // Đồng bộ hộp xe theo từng vòng cập nhật script/render.
+        // readCars chỉ giữ tối đa 8 xe gần nhất.
+        readCars();
+        sWait(0);
     }
 }
 
